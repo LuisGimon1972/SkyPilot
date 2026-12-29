@@ -103,6 +103,114 @@ interface BirdItem {
   flapPhase: number;
 }
 
+interface LandingGearRig {
+  root: THREE.Group;
+  noseStrut: THREE.Group;
+  leftStrut: THREE.Group;
+  rightStrut: THREE.Group;
+  wheels: THREE.Mesh[];
+  deployFactor: number; // 1 = estendido, 0 = recolhido
+}
+
+function createWheelMesh(
+  radius: number,
+  width: number,
+  tireMat: THREE.Material,
+  rimMat: THREE.Material,
+): THREE.Mesh {
+  const tire = new THREE.Mesh(new THREE.CylinderGeometry(radius, radius, width, 16), tireMat);
+  tire.rotation.z = Math.PI / 2;
+
+  const rim = new THREE.Mesh(
+    new THREE.CylinderGeometry(radius * 0.52, radius * 0.52, width * 1.08, 12),
+    rimMat,
+  );
+  rim.rotation.z = Math.PI / 2;
+  tire.add(rim);
+
+  return tire;
+}
+
+function createLandingGearRig(): LandingGearRig {
+  const root = new THREE.Group();
+  root.name = 'landingGearGroup';
+
+  const strutMat = new THREE.MeshStandardMaterial({
+    color: 0xcbd5e1,
+    metalness: 0.75,
+    roughness: 0.3,
+  });
+  const tireMat = new THREE.MeshStandardMaterial({
+    color: 0x1e293b,
+    metalness: 0.1,
+    roughness: 0.9,
+  });
+  const rimMat = new THREE.MeshStandardMaterial({
+    color: 0x94a3b8,
+    metalness: 0.8,
+    roughness: 0.25,
+  });
+
+  const wheels: THREE.Mesh[] = [];
+
+  // Trem dianteiro (bequilha)
+  const noseStrut = new THREE.Group();
+  noseStrut.position.set(0, -0.35, -1.65);
+  const noseLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 1.05, 8), strutMat);
+  noseLeg.position.set(0, -0.52, 0);
+  const noseWheel = createWheelMesh(0.32, 0.24, tireMat, rimMat);
+  noseWheel.position.set(0, -1.02, 0);
+  noseStrut.add(noseLeg, noseWheel);
+  wheels.push(noseWheel);
+  root.add(noseStrut);
+
+  // Trem principal esquerdo
+  const leftStrut = new THREE.Group();
+  leftStrut.position.set(-1.55, -0.3, 0.35);
+  const leftLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.075, 1.15, 8), strutMat);
+  leftLeg.position.set(0, -0.55, 0);
+  leftLeg.rotation.z = -0.14;
+  const leftAxle = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.55, 8), strutMat);
+  leftAxle.rotation.z = Math.PI / 2;
+  leftAxle.position.set(-0.22, -1.06, 0);
+  const leftWheel = createWheelMesh(0.42, 0.32, tireMat, rimMat);
+  leftWheel.position.set(-0.28, -1.06, 0);
+  leftStrut.add(leftLeg, leftAxle, leftWheel);
+  wheels.push(leftWheel);
+  root.add(leftStrut);
+
+  // Trem principal direito
+  const rightStrut = new THREE.Group();
+  rightStrut.position.set(1.55, -0.3, 0.35);
+  const rightLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.075, 1.15, 8), strutMat);
+  rightLeg.position.set(0, -0.55, 0);
+  rightLeg.rotation.z = 0.14;
+  const rightAxle = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.55, 8), strutMat);
+  rightAxle.rotation.z = Math.PI / 2;
+  rightAxle.position.set(0.22, -1.06, 0);
+  const rightWheel = createWheelMesh(0.42, 0.32, tireMat, rimMat);
+  rightWheel.position.set(0.28, -1.06, 0);
+  rightStrut.add(rightLeg, rightAxle, rightWheel);
+  wheels.push(rightWheel);
+  root.add(rightStrut);
+
+  return {
+    root,
+    noseStrut,
+    leftStrut,
+    rightStrut,
+    wheels,
+    deployFactor: 1,
+  };
+}
+
+function shouldDeployGear(currentState: FlightState): boolean {
+  if (currentState.crashed) return true;
+  if (currentState.phase === 'takeoff' || currentState.phase === 'landing') return true;
+  if (currentState.phase === 'finished') return true;
+  return currentState.position.y <= 14;
+}
+
 function createRunwayTexture(): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 256;
@@ -488,7 +596,6 @@ function buildAirfieldGroup(): THREE.Group {
   airfieldGroup.position.set(RUNWAY_SPEC.x, 0, RUNWAY_SPEC.z);
   airfieldGroup.rotation.y = -RUNWAY_SPEC.heading;
 
-  // Plataforma base sólida para evitar sumiço sobre o mar ou z-fighting
   const basePad = new THREE.Mesh(
     new THREE.BoxGeometry(RUNWAY_SPEC.width + 96, 0.5, RUNWAY_SPEC.length + 140),
     new THREE.MeshStandardMaterial({
@@ -517,7 +624,6 @@ function buildAirfieldGroup(): THREE.Group {
   landMesh.renderOrder = 1;
   airfieldGroup.add(landMesh);
 
-  // Pista principal de decolagem
   runwayTexture = createRunwayTexture();
   const runwayGeo = new THREE.PlaneGeometry(RUNWAY_SPEC.width, RUNWAY_SPEC.length);
   const runwayMat = new THREE.MeshStandardMaterial({
@@ -539,7 +645,6 @@ function buildAirfieldGroup(): THREE.Group {
   const halfW = RUNWAY_BOUNDS.halfWidth;
   const halfL = RUNWAY_BOUNDS.halfLength;
 
-  // Faixa de toque / cabeceira final
   const endThreshold = new THREE.Mesh(
     new THREE.PlaneGeometry(RUNWAY_SPEC.width * 0.92, 18),
     new THREE.MeshBasicMaterial({
@@ -555,7 +660,6 @@ function buildAirfieldGroup(): THREE.Group {
   endThreshold.renderOrder = 4;
   airfieldGroup.add(endThreshold);
 
-  // Balizas e sinalização de cabeceira
   const beaconGroup = new THREE.Group();
   beaconGroup.name = 'beaconGroup';
 
@@ -693,7 +797,7 @@ onMounted(() => {
     );
     scene.add(arrivalRunwayGroup);
 
-    // Nuvens diurnas em camadas
+    // Nuvens de adorno no céu alto/afastado (fora do corredor de voo e decolagem)
     const clouds: CloudItem[] = [];
     const cloudPuffGeo = new THREE.IcosahedronGeometry(1, 1);
     const cloudMat = new THREE.MeshStandardMaterial({
@@ -701,17 +805,18 @@ onMounted(() => {
       roughness: 0.92,
       metalness: 0,
       transparent: true,
-      opacity: 0.88,
+      opacity: 0.72,
+      depthWrite: false,
     });
     const cloudSpecs: [number, number, number, number][] = [
-      [-140, 92, -120, 1.1],
-      [150, 108, -190, 1.3],
-      [-90, 100, -310, 1.0],
-      [120, 118, -420, 1.4],
-      [-210, 88, -470, 1.2],
-      [60, 96, -80, 0.95],
-      [220, 112, -280, 1.15],
-      [-260, 118, -220, 1.25],
+      [-380, 195, -440, 1.4],
+      [410, 215, -520, 1.6],
+      [-260, 205, -720, 1.35],
+      [330, 225, -790, 1.7],
+      [-510, 190, -280, 1.5],
+      [470, 210, -220, 1.35],
+      [0, 240, -860, 1.8],
+      [-540, 220, -640, 1.45],
     ];
     for (const [cx, cy, cz, scale] of cloudSpecs) {
       const g = new THREE.Group();
@@ -732,7 +837,7 @@ onMounted(() => {
       scene.add(g);
       clouds.push({
         group: g,
-        speed: 2.0 + (scale - 0.9) * 2.4,
+        speed: 1.8 + (scale - 0.9) * 2.0,
       });
     }
 
@@ -769,43 +874,46 @@ onMounted(() => {
       }
     }
 
-    // Aeronave
+    // Aeronave + trem de pouso retrátil com pneus
     aircraft = createAircraftRig();
+    const landingGear = createLandingGearRig();
+    aircraft.root.add(landingGear.root);
     scene.add(aircraft.root);
 
-    // Correntes térmicas com anéis ascendentes visíveis
+    // Correntes térmicas discretas (sem bloquear a pista nem os anéis)
     const tGeo = new THREE.CylinderGeometry(1, 1, 1, 16, 1, true);
     const tMat = new THREE.MeshBasicMaterial({
-      color: 0x0284c7,
+      color: 0x38bdf8,
       transparent: true,
-      opacity: 0.14,
+      opacity: 0.035,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
     const thermalRings: { mesh: THREE.Mesh; baseY: number; height: number; phase: number }[] = [];
-    const tRingGeo = new THREE.TorusGeometry(1, 0.25, 8, 24);
+    const tRingGeo = new THREE.TorusGeometry(1, 0.14, 8, 24);
     const tRingMat = new THREE.MeshBasicMaterial({
-      color: 0xe0f2fe,
+      color: 0xbae6fd,
       transparent: true,
-      opacity: 0.55,
+      opacity: 0.22,
+      depthWrite: false,
     });
 
     INITIAL_THERMALS.forEach((t, idx) => {
       const m = new THREE.Mesh(tGeo, tMat);
-      m.scale.set(t.radius, t.height, t.radius);
+      m.scale.set(t.radius * 0.75, t.height, t.radius * 0.75);
       m.position.set(t.position.x, t.position.y, t.position.z);
       scene!.add(m);
 
-      for (let r = 0; r < 3; r++) {
+      for (let r = 0; r < 2; r++) {
         const ring = new THREE.Mesh(tRingGeo, tRingMat);
         ring.rotation.x = Math.PI / 2;
-        ring.scale.setScalar(t.radius * 0.85);
+        ring.scale.setScalar(t.radius * 0.72);
         scene!.add(ring);
         thermalRings.push({
           mesh: ring,
           baseY: t.position.y - t.height * 0.4,
           height: t.height * 0.8,
-          phase: idx * 0.7 + r / 3,
+          phase: idx * 0.7 + r / 2,
         });
       }
     });
@@ -834,16 +942,14 @@ onMounted(() => {
     }
     const airGeo = new THREE.BufferGeometry();
     airGeo.setAttribute('position', new THREE.BufferAttribute(airPositions, 3));
-    const airPoints = new THREE.Points(
-      airGeo,
-      new THREE.PointsMaterial({
-        color: 0xffffff,
-        size: 0.6,
-        transparent: true,
-        opacity: 0.45,
-        depthWrite: false,
-      }),
-    );
+    const airMat = new THREE.PointsMaterial({
+      color: 0xffffff,
+      size: 0.6,
+      transparent: true,
+      opacity: 0.45,
+      depthWrite: false,
+    });
+    const airPoints = new THREE.Points(airGeo, airMat);
     scene.add(airPoints);
 
     resetFlight();
@@ -853,6 +959,8 @@ onMounted(() => {
     const desiredCamPos = new THREE.Vector3();
     const upAxis = new THREE.Vector3(0, 1, 0);
     const euler = new THREE.Euler(0, 0, 0, 'YXZ');
+    const forwardDir = new THREE.Vector3();
+    const toCloud = new THREE.Vector3();
 
     resizeObserver = new ResizeObserver(() => updateRendererSize(el));
     resizeObserver.observe(el);
@@ -907,10 +1015,25 @@ onMounted(() => {
           }
         }
 
-        // Nuvens derivando
+        // Posição e atitude do avião
+        aircraft.root.position.set(state.position.x, state.position.y, state.position.z);
+        euler.set(state.pitch, -state.yaw, -state.roll, 'YXZ');
+        aircraft.root.quaternion.setFromEuler(euler);
+
+        // Nuvens de adorno: oculta qualquer nuvem que invada o cone de visão ou a decolagem
+        forwardDir.set(0, 0, -1).applyQuaternion(aircraft.root.quaternion).normalize();
         for (const c of clouds) {
           c.group.position.x += c.speed * dt;
-          if (c.group.position.x > 460) c.group.position.x = -460;
+          if (c.group.position.x > 680) c.group.position.x = -680;
+
+          toCloud.subVectors(c.group.position, aircraft.root.position);
+          const dist = toCloud.length();
+          const inFrontCone = dist > 0.001 && toCloud.normalize().dot(forwardDir) > 0.55;
+          const blocksTakeoff =
+            state.phase === 'takeoff' && (c.group.position.y < 160 || dist < 340);
+          const blocksView = inFrontCone && dist < 520;
+
+          c.group.visible = !(blocksTakeoff || blocksView);
         }
 
         // Pássaros em círculo + bater de asas
@@ -931,15 +1054,28 @@ onMounted(() => {
           tr.mesh.position.y = tr.baseY + tr.phase * tr.height;
         }
 
-        // Posição e atitude do avião
-        aircraft.root.position.set(state.position.x, state.position.y, state.position.z);
-        euler.set(state.pitch, -state.yaw, -state.roll, 'YXZ');
-        aircraft.root.quaternion.setFromEuler(euler);
+        // Trem de pouso: recolhe ao elevar, mostra novamente na aterrissagem
+        const targetDeploy = shouldDeployGear(state) ? 1 : 0;
+        landingGear.deployFactor += (targetDeploy - landingGear.deployFactor) * Math.min(1, dt * 6);
+        const f = landingGear.deployFactor;
+
+        landingGear.noseStrut.rotation.x = -(1 - f) * (Math.PI * 0.48);
+        landingGear.leftStrut.rotation.z = (1 - f) * (Math.PI * 0.45);
+        landingGear.rightStrut.rotation.z = -(1 - f) * (Math.PI * 0.45);
+        landingGear.root.scale.setScalar(THREE.MathUtils.lerp(0.05, 1, f));
+        landingGear.root.visible = f > 0.06;
+
+        // Giro dos pneus conforme velocidade no solo
+        if (state.position.y <= 2.4 && state.speed > 0.2) {
+          const wheelSpin = dt * state.speed * 2.2;
+          for (const wheel of landingGear.wheels) {
+            wheel.rotation.x -= wheelSpin;
+          }
+        }
 
         // Partículas de ar acompanhando a velocidade
         airPoints.position.set(state.position.x, state.position.y, state.position.z);
         airPoints.rotation.y = -state.yaw;
-        const airMat = airPoints.material as THREE.PointsMaterial;
         airMat.opacity = Math.min(0.75, 0.22 + (state.speed / 55) * 0.45);
 
         // Hélice, chama de boost e rastros das asas
