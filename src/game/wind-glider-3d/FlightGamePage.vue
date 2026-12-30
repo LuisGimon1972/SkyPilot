@@ -4,7 +4,7 @@
       <div>
         <div class="text-h5 text-weight-bold">Sky Pilot Game</div>
         <div class="text-caption text-grey-4">
-          Anéis: {{ telemetry.ringsCleared }}/{{ telemetry.totalRings }} · Pontos:
+          Rings: {{ telemetry.ringsCleared }}/{{ telemetry.totalRings }} · Score:
           {{ telemetry.score }}
         </div>
       </div>
@@ -31,21 +31,19 @@
 
     <div class="row q-gutter-sm q-mb-sm text-body2">
       <q-chip :color="phaseChipColor" text-color="dark" class="text-weight-bold">
-        Fase: {{ phaseLabel }}
+        Phase: {{ phaseLabel }}
       </q-chip>
-      <q-chip color="blue-grey-9" text-color="white">
-        Velocidade: {{ telemetry.speed }} km/h
-      </q-chip>
+      <q-chip color="blue-grey-9" text-color="white"> Speed: {{ telemetry.speed }} km/h </q-chip>
       <q-chip color="blue-grey-9" text-color="white"> Altitude: {{ telemetry.altitude }} m </q-chip>
       <q-chip color="blue-grey-9" text-color="amber-3"> Boost: {{ telemetry.boost }}% </q-chip>
       <q-chip :color="telemetry.inThermal ? 'cyan-8' : 'grey-9'" text-color="white">
-        {{ telemetry.inThermal ? 'Em corrente térmica' : 'Voo livre' }}
+        {{ telemetry.inThermal ? 'In thermal updraft' : 'Free flight' }}
       </q-chip>
       <q-chip v-if="telemetry.takeoffRating" color="teal-8" text-color="white">
-        Descolagem: {{ telemetry.takeoffRating }}
+        Takeoff: {{ telemetry.takeoffRating }}
       </q-chip>
       <q-chip v-if="telemetry.landingGrade" color="indigo-8" text-color="white">
-        Pouso: {{ telemetry.landingGrade }}
+        Landing: {{ telemetry.landingGrade }}
       </q-chip>
     </div>
 
@@ -115,37 +113,33 @@
       <q-card class="bg-grey-10 text-white" style="min-width: 340px">
         <q-card-section>
           <div class="text-h6 text-weight-bold">
-            {{ isLandingSuccess ? 'Voo concluído!' : 'Aterragem forçada' }}
+            {{ summaryTitle }}
           </div>
           <div class="text-caption text-grey-4 q-mt-xs">
-            {{
-              isLandingSuccess
-                ? 'Completaste a rota e pousaste na pista.'
-                : 'O toque ou a corrida não atenderam aos limites da pista.'
-            }}
+            {{ summarySubtitle }}
           </div>
         </q-card-section>
 
         <q-card-section class="q-pt-none q-gutter-xs">
           <div v-if="lastEvaluation?.takeoff">
-            Descolagem (<strong>{{ lastEvaluation.takeoff.rating }}</strong
+            Takeoff (<strong>{{ lastEvaluation.takeoff.rating }}</strong
             >):
             {{ lastEvaluation.takeoff.summary }}
             ({{ lastEvaluation.takeoff.scoreDelta >= 0 ? '+' : ''
             }}{{ lastEvaluation.takeoff.scoreDelta }} pts)
           </div>
           <div v-if="lastEvaluation?.landing">
-            Aterragem (<strong>{{ lastEvaluation.landing.grade }}</strong
+            Landing (<strong>{{ lastEvaluation.landing.grade }}</strong
             >):
             {{ lastEvaluation.landing.summary }}
             ({{ lastEvaluation.landing.scoreDelta >= 0 ? '+' : ''
             }}{{ lastEvaluation.landing.scoreDelta }} pts)
           </div>
           <div class="q-pt-xs">
-            Pontuação final: <strong>{{ lastEvaluation?.totalScore ?? telemetry.score }}</strong>
+            Final score: <strong>{{ lastEvaluation?.totalScore ?? telemetry.score }}</strong>
           </div>
           <div>
-            Anéis: <strong>{{ telemetry.ringsCleared }}/{{ telemetry.totalRings }}</strong>
+            Rings: <strong>{{ telemetry.ringsCleared }}/{{ telemetry.totalRings }}</strong>
           </div>
         </q-card-section>
 
@@ -155,7 +149,7 @@
             no-caps
             color="amber-7"
             text-color="dark"
-            label="Voar novamente"
+            label="Fly again"
             @click="handleReset"
           />
         </q-card-actions>
@@ -171,6 +165,11 @@ import { useFlightAudio } from './composables/useFlightAudio';
 import { INITIAL_RINGS } from './config/flight.config';
 import type { FlightEvaluation, FlightInput, FlightTelemetry } from './types/flight.types';
 
+type FlightCompletedPayload = FlightEvaluation & {
+  outcome?: string;
+  isPerfectLanding?: boolean;
+};
+
 const {
   isMuted,
   toggleMute,
@@ -184,7 +183,7 @@ const {
 const resetToken = ref(0);
 const summaryOpen = ref(false);
 const hasPlayedEndAudio = ref(false);
-const lastEvaluation = ref<FlightEvaluation | null>(null);
+const lastEvaluation = ref<FlightCompletedPayload | null>(null);
 const touchInput = reactive<Partial<FlightInput>>({});
 
 const telemetry = reactive<FlightTelemetry>({
@@ -202,10 +201,10 @@ const telemetry = reactive<FlightTelemetry>({
 });
 
 const phaseLabelMap: Record<FlightTelemetry['phase'], string> = {
-  takeoff: 'Decolagem',
-  airborne: 'Em voo',
-  landing: 'Aproximação / Pouso',
-  finished: 'Concluído',
+  takeoff: 'Takeoff',
+  airborne: 'Airborne',
+  landing: 'Approach / Landing',
+  finished: 'Completed',
 };
 
 const phaseColorMap: Record<FlightTelemetry['phase'], string> = {
@@ -217,22 +216,46 @@ const phaseColorMap: Record<FlightTelemetry['phase'], string> = {
 
 const phaseHintMap: Record<FlightTelemetry['phase'], string> = {
   takeoff:
-    'Acelera na pista (Boost/Shift) e, ao ganhar velocidade, puxa Pitch + (W/Seta Cima) para descolar.',
-  airborne: 'Cruza os anéis e aproveita as térmicas para manter altitude e boost.',
-  landing: 'Retorna para a pista iluminada, alinha o rumo e desce suavemente até tocar o solo.',
-  finished: 'Missão encerrada. Consulta a avaliação ou reinicia o voo.',
+    'Accelerate down the runway (Boost/Shift) and, once up to speed, pull Pitch + (W/Up Arrow) to take off.',
+  airborne: 'Fly through the rings and ride thermals to keep altitude and boost.',
+  landing: 'Return to the lit runway, align your heading, and descend smoothly to touch down.',
+  finished: 'Mission complete. Review your evaluation or restart the flight.',
 };
 
 const phaseLabel = computed(() => phaseLabelMap[telemetry.phase]);
 const phaseChipColor = computed(() => phaseColorMap[telemetry.phase]);
 const phaseHint = computed(() => phaseHintMap[telemetry.phase]);
 
-const isLandingSuccess = computed(
+const isCrashOutcome = computed(
   () =>
-    !telemetry.crashed &&
-    (telemetry.phase === 'finished' ||
-      (lastEvaluation.value?.landing !== null && lastEvaluation.value?.landing?.grade !== 'CRASH')),
+    telemetry.crashed ||
+    lastEvaluation.value?.landing?.grade === 'CRASH' ||
+    telemetry.landingGrade === 'CRASH',
 );
+
+const isPerfectLandingSuccess = computed(() => {
+  if (isCrashOutcome.value) return false;
+  if (typeof lastEvaluation.value?.isPerfectLanding === 'boolean') {
+    return lastEvaluation.value.isPerfectLanding;
+  }
+  return lastEvaluation.value?.outcome === 'Simulation completed successfully';
+});
+
+const summaryTitle = computed(() => {
+  if (isCrashOutcome.value) return 'Crash landing';
+  if (isPerfectLandingSuccess.value) return 'Simulation completed successfully';
+  return lastEvaluation.value?.outcome || 'Flight finished (score recorded)';
+});
+
+const summarySubtitle = computed(() => {
+  if (isCrashOutcome.value) {
+    return 'Touchdown or rollout did not stay within runway limits.';
+  }
+  if (isPerfectLandingSuccess.value) {
+    return 'Gear stayed locked down, touchdown was smooth, aligned, and within runway bounds.';
+  }
+  return 'Score recorded and landing gear stayed locked down. Complete all 4 landing checkpoints (gear, smooth touch, alignment, and runway bounds) for a perfect victory.';
+});
 
 function setTouch<K extends keyof FlightInput>(key: K, value: FlightInput[K]) {
   touchInput[key] = value;
@@ -264,8 +287,21 @@ function onRingCleared() {
   playRingTone();
 }
 
-function onFlightCompleted(payload: FlightEvaluation) {
+function triggerEndAudioOnce() {
+  if (hasPlayedEndAudio.value) return;
+  hasPlayedEndAudio.value = true;
+
+  if (isCrashOutcome.value) {
+    playCrashTone();
+  } else if (isPerfectLandingSuccess.value) {
+    playVictoryTone();
+  }
+}
+
+function onFlightCompleted(payload: FlightCompletedPayload) {
   lastEvaluation.value = payload;
+  summaryOpen.value = true;
+  triggerEndAudioOnce();
 }
 
 function handleReset() {
@@ -279,17 +315,13 @@ function handleReset() {
 watch(
   () => [telemetry.crashed, telemetry.phase] as const,
   ([crashed, phase]) => {
-    if (summaryOpen.value) return;
-    if (!crashed && phase !== 'finished') return;
-
-    summaryOpen.value = true;
-    if (!hasPlayedEndAudio.value) {
-      hasPlayedEndAudio.value = true;
-      if (crashed || lastEvaluation.value?.landing?.grade === 'CRASH') {
-        playCrashTone();
-      } else {
-        playVictoryTone();
-      }
+    if (crashed) {
+      summaryOpen.value = true;
+      triggerEndAudioOnce();
+      return;
+    }
+    if (phase === 'finished' && lastEvaluation.value) {
+      summaryOpen.value = true;
     }
   },
 );

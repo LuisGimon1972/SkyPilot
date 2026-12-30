@@ -27,7 +27,7 @@ export const ARRIVAL_RUNWAY_SPEC: RunwaySpec = {
   z: -560,
   width: RUNWAY_SPEC.width,
   length: RUNWAY_SPEC.length,
-  heading: Math.PI, // Virada para quem chega de -Z
+  heading: 0, // Alinhada ao eixo -Z para quem chega de r4 (-350)
   rotationSpeed: RUNWAY_SPEC.rotationSpeed,
 };
 

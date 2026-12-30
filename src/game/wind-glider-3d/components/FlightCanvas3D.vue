@@ -9,7 +9,7 @@
     @pointerleave="onPointerUp"
   >
     <div v-if="webglError" class="flight-fallback">
-      WebGL indisponível neste navegador/iframe. Ative a aceleração gráfica para o modo 3D.
+      WebGL is unavailable in this browser/iframe. Enable hardware acceleration for 3D mode.
     </div>
   </div>
 </template>
@@ -36,6 +36,11 @@ import type {
 } from '../types/flight.types';
 import { createAircraftRig, type AircraftRig } from './aircraftMesh';
 
+type FlightCompletedPayload = FlightEvaluation & {
+  outcome?: string;
+  isPerfectLanding?: boolean;
+};
+
 const props = withDefaults(
   defineProps<{
     touchInput?: Partial<FlightInput>;
@@ -52,7 +57,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   telemetry: [payload: FlightTelemetry];
   ringCleared: [payload: { ringsCleared: number; score: number }];
-  flightCompleted: [payload: FlightEvaluation];
+  flightCompleted: [payload: FlightCompletedPayload];
 }>();
 
 const containerRef = ref<HTMLDivElement | null>(null);
@@ -70,6 +75,8 @@ let resizeObserver: ResizeObserver | null = null;
 let isPaused = false;
 let contextLost = false;
 let completionEmitted = false;
+let gearLockedDown = false;
+let landingGearLocked = false; // trava definitiva apenas na aterrissagem
 let lastTelemetryTime = 0;
 let lastTelemetryPhase: FlightState['phase'] | null = null;
 let lastTelemetryCrashed = false;
@@ -79,7 +86,7 @@ let state: FlightState = structuredClone(INITIAL_FLIGHT_STATE);
 let rings: FlightRing[] = structuredClone(INITIAL_RINGS);
 const ringMeshes: THREE.Mesh[] = [];
 
-// Controle por arraste no canvas (mouse / touch)
+// Canvas drag controls (mouse / touch)
 let isDragging = false;
 let dragStartX = 0;
 let dragStartY = 0;
@@ -109,7 +116,40 @@ interface LandingGearRig {
   leftStrut: THREE.Group;
   rightStrut: THREE.Group;
   wheels: THREE.Mesh[];
-  deployFactor: number; // 1 = estendido, 0 = recolhido
+  deployFactor: number; // 1 = extended, 0 = retracted
+}
+
+let landingGearRef: LandingGearRig | null = null;
+
+function normalizeAngle(angle: number): number {
+  let a = (angle + Math.PI) % (Math.PI * 2);
+  if (a < 0) a += Math.PI * 2;
+  return a - Math.PI;
+}
+
+function isAlignedWithRunway(currentState: FlightState, spec: RunwaySpec): boolean {
+  const directError = Math.abs(normalizeAngle(currentState.yaw - spec.heading));
+  const reciprocalError = Math.abs(normalizeAngle(currentState.yaw - (spec.heading + Math.PI)));
+  const headingError = Math.min(directError, reciprocalError);
+
+  const maxHeadingErrorRad = THREE.MathUtils.degToRad(15);
+  const maxRollRad = THREE.MathUtils.degToRad(12);
+  return headingError <= maxHeadingErrorRad && Math.abs(currentState.roll) <= maxRollRad;
+}
+
+function isWithinRunwayBounds(currentState: FlightState, spec: RunwaySpec): boolean {
+  const dx = currentState.position.x - spec.x;
+  const dz = currentState.position.z - spec.z;
+
+  // Matches replica rotation.y = -spec.heading
+  const cosH = Math.cos(spec.heading);
+  const sinH = Math.sin(spec.heading);
+  const localX = dx * cosH - dz * sinH;
+  const localZ = dx * sinH + dz * cosH;
+
+  const halfWidth = spec.width * 0.5;
+  const halfLength = spec.length * 0.5;
+  return Math.abs(localX) <= halfWidth && Math.abs(localZ) <= halfLength;
 }
 
 function createWheelMesh(
@@ -122,7 +162,7 @@ function createWheelMesh(
   tire.rotation.z = Math.PI / 2;
 
   const rim = new THREE.Mesh(
-    new THREE.CylinderGeometry(radius * 0.52, radius * 0.52, width * 1.08, 12),
+    new THREE.CylinderGeometry(radius * 0.56, radius * 0.56, width * 1.12, 12),
     rimMat,
   );
   rim.rotation.z = Math.PI / 2;
@@ -136,60 +176,60 @@ function createLandingGearRig(): LandingGearRig {
   root.name = 'landingGearGroup';
 
   const strutMat = new THREE.MeshStandardMaterial({
-    color: 0xcbd5e1,
-    metalness: 0.75,
+    color: 0xe2e8f0,
+    metalness: 0.65,
     roughness: 0.3,
   });
   const tireMat = new THREE.MeshStandardMaterial({
-    color: 0x1e293b,
-    metalness: 0.1,
-    roughness: 0.9,
+    color: 0x334155,
+    metalness: 0.15,
+    roughness: 0.75,
   });
   const rimMat = new THREE.MeshStandardMaterial({
-    color: 0x94a3b8,
-    metalness: 0.8,
+    color: 0xe2e8f0,
+    metalness: 0.75,
     roughness: 0.25,
   });
 
   const wheels: THREE.Mesh[] = [];
 
-  // Trem dianteiro (bequilha)
+  // Nose gear
   const noseStrut = new THREE.Group();
   noseStrut.position.set(0, -0.35, -1.65);
-  const noseLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 1.05, 8), strutMat);
-  noseLeg.position.set(0, -0.52, 0);
-  const noseWheel = createWheelMesh(0.32, 0.24, tireMat, rimMat);
-  noseWheel.position.set(0, -1.02, 0);
+  const noseLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 1.15, 8), strutMat);
+  noseLeg.position.set(0, -0.58, 0);
+  const noseWheel = createWheelMesh(0.48, 0.32, tireMat, rimMat);
+  noseWheel.position.set(0, -1.18, 0);
   noseStrut.add(noseLeg, noseWheel);
   wheels.push(noseWheel);
   root.add(noseStrut);
 
-  // Trem principal esquerdo
+  // Left main gear
   const leftStrut = new THREE.Group();
-  leftStrut.position.set(-1.55, -0.3, 0.35);
-  const leftLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.075, 1.15, 8), strutMat);
-  leftLeg.position.set(0, -0.55, 0);
+  leftStrut.position.set(-1.85, -0.25, 0.35);
+  const leftLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.095, 1.25, 8), strutMat);
+  leftLeg.position.set(0, -0.6, 0);
   leftLeg.rotation.z = -0.14;
-  const leftAxle = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.55, 8), strutMat);
+  const leftAxle = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.65, 8), strutMat);
   leftAxle.rotation.z = Math.PI / 2;
-  leftAxle.position.set(-0.22, -1.06, 0);
-  const leftWheel = createWheelMesh(0.42, 0.32, tireMat, rimMat);
-  leftWheel.position.set(-0.28, -1.06, 0);
+  leftAxle.position.set(-0.28, -1.15, 0);
+  const leftWheel = createWheelMesh(0.62, 0.42, tireMat, rimMat);
+  leftWheel.position.set(-0.36, -1.15, 0);
   leftStrut.add(leftLeg, leftAxle, leftWheel);
   wheels.push(leftWheel);
   root.add(leftStrut);
 
-  // Trem principal direito
+  // Right main gear
   const rightStrut = new THREE.Group();
-  rightStrut.position.set(1.55, -0.3, 0.35);
-  const rightLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.075, 1.15, 8), strutMat);
-  rightLeg.position.set(0, -0.55, 0);
+  rightStrut.position.set(1.85, -0.25, 0.35);
+  const rightLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.095, 1.25, 8), strutMat);
+  rightLeg.position.set(0, -0.6, 0);
   rightLeg.rotation.z = 0.14;
-  const rightAxle = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.55, 8), strutMat);
+  const rightAxle = new THREE.Mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.65, 8), strutMat);
   rightAxle.rotation.z = Math.PI / 2;
-  rightAxle.position.set(0.22, -1.06, 0);
-  const rightWheel = createWheelMesh(0.42, 0.32, tireMat, rimMat);
-  rightWheel.position.set(0.28, -1.06, 0);
+  rightAxle.position.set(0.28, -1.15, 0);
+  const rightWheel = createWheelMesh(0.62, 0.42, tireMat, rimMat);
+  rightWheel.position.set(0.36, -1.15, 0);
   rightStrut.add(rightLeg, rightAxle, rightWheel);
   wheels.push(rightWheel);
   root.add(rightStrut);
@@ -202,13 +242,6 @@ function createLandingGearRig(): LandingGearRig {
     wheels,
     deployFactor: 1,
   };
-}
-
-function shouldDeployGear(currentState: FlightState): boolean {
-  if (currentState.crashed) return true;
-  if (currentState.phase === 'takeoff' || currentState.phase === 'landing') return true;
-  if (currentState.phase === 'finished') return true;
-  return currentState.position.y <= 14;
 }
 
 function createRunwayTexture(): THREE.CanvasTexture {
@@ -300,7 +333,7 @@ function createMountainRingGeometry(
 
   const posAttr = geo.attributes.position;
   if (!(posAttr instanceof THREE.BufferAttribute)) {
-    throw new Error('Esperado BufferAttribute em geo.attributes.position');
+    throw new Error('Expected BufferAttribute in geo.attributes.position');
   }
 
   const pos = posAttr;
@@ -370,6 +403,11 @@ function resetFlight(): void {
   dragInput.pitch = 0;
   dragInput.roll = 0;
   completionEmitted = false;
+  gearLockedDown = false;
+  landingGearLocked = false;
+  if (landingGearRef) {
+    landingGearRef.deployFactor = 1;
+  }
   lastTelemetryTime = 0;
   lastTelemetryPhase = null;
   lastTelemetryCrashed = false;
@@ -444,7 +482,7 @@ function readInput(): FlightInput {
     (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
   const keyPitch = props.invertPitch ? -rawPitch : rawPitch;
 
-  // Esquerda = -1, Direita = +1
+  // Left = -1, Right = +1
   const keyRoll =
     (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) -
     (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
@@ -733,7 +771,7 @@ onMounted(() => {
     renderer.domElement.addEventListener('webglcontextlost', onContextLost, false);
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored, false);
 
-    // Iluminação diurna
+    // Daylight lighting
     const hemi = new THREE.HemisphereLight(0xe0f2fe, 0x1e6091, 1.45);
     scene.add(hemi);
 
@@ -741,7 +779,7 @@ onMounted(() => {
     sunLight.position.set(220, 240, -340);
     scene.add(sunLight);
 
-    // Sol com halo suave
+    // Sun with soft halo
     const sunGroup = new THREE.Group();
     const sunMesh = new THREE.Mesh(
       new THREE.SphereGeometry(32, 24, 24),
@@ -761,7 +799,7 @@ onMounted(() => {
     sunGroup.position.set(240, 210, -560);
     scene.add(sunGroup);
 
-    // Mar diurno ao redor do complexo
+    // Daylight sea around the airfield
     const seaGeo = new THREE.PlaneGeometry(2200, 2200);
     const seaMat = new THREE.MeshStandardMaterial({
       color: 0x0e7490,
@@ -773,7 +811,7 @@ onMounted(() => {
     sea.renderOrder = 0;
     scene.add(sea);
 
-    // Cadeia de montanhas ao redor do horizonte
+    // Horizon mountain ring
     const mountains = new THREE.Mesh(
       createMountainRingGeometry(520, 920, 72, 4),
       new THREE.MeshStandardMaterial({
@@ -785,7 +823,7 @@ onMounted(() => {
     );
     scene.add(mountains);
 
-    // Pista de saída + réplica separada no extremo oposto do mar (chegada)
+    // Departure runway + separate arrival runway replica across the sea
     const airfieldGroup = buildAirfieldGroup();
     const beaconGroup = airfieldGroup.getObjectByName('beaconGroup') as THREE.Group | undefined;
     scene.add(airfieldGroup);
@@ -797,7 +835,7 @@ onMounted(() => {
     );
     scene.add(arrivalRunwayGroup);
 
-    // Nuvens de adorno no céu alto/afastado (fora do corredor de voo e decolagem)
+    // High/distant decorative clouds outside the flight and takeoff corridor
     const clouds: CloudItem[] = [];
     const cloudPuffGeo = new THREE.IcosahedronGeometry(1, 1);
     const cloudMat = new THREE.MeshStandardMaterial({
@@ -841,7 +879,7 @@ onMounted(() => {
       });
     }
 
-    // Bandos de pássaros em voo circular
+    // Circling bird flocks
     const birds: BirdItem[] = [];
     const wingGeo = new THREE.BoxGeometry(2.6, 0.16, 0.85);
     const birdMat = new THREE.MeshBasicMaterial({ color: 0x0f172a });
@@ -874,13 +912,14 @@ onMounted(() => {
       }
     }
 
-    // Aeronave + trem de pouso retrátil com pneus
+    // Aircraft + retractable landing gear with wheels
     aircraft = createAircraftRig();
     const landingGear = createLandingGearRig();
+    landingGearRef = landingGear;
     aircraft.root.add(landingGear.root);
     scene.add(aircraft.root);
 
-    // Correntes térmicas discretas (sem bloquear a pista nem os anéis)
+    // Subtle thermal updrafts (low opacity to keep runway and rings clear)
     const tGeo = new THREE.CylinderGeometry(1, 1, 1, 16, 1, true);
     const tMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
@@ -918,7 +957,7 @@ onMounted(() => {
       }
     });
 
-    // Anéis de rota
+    // Route rings
     const ringGeo = new THREE.TorusGeometry(10.5, 0.55, 12, 32);
     for (const ring of rings) {
       const ringMat = new THREE.MeshStandardMaterial({
@@ -932,7 +971,7 @@ onMounted(() => {
       ringMeshes.push(mesh);
     }
 
-    // Partículas de fluxo de ar ao redor do avião
+    // Airflow particles around the aircraft
     const airCount = 140;
     const airPositions = new Float32Array(airCount * 3);
     for (let i = 0; i < airCount; i++) {
@@ -955,7 +994,7 @@ onMounted(() => {
     resetFlight();
 
     const airborneCamOffset = new THREE.Vector3(0, 6.5, 16);
-    const runwayCamOffset = new THREE.Vector3(0, 4.8, 15);
+    const runwayCamOffset = new THREE.Vector3(0, 6.8, 17);
     const desiredCamPos = new THREE.Vector3();
     const upAxis = new THREE.Vector3(0, 1, 0);
     const euler = new THREE.Euler(0, 0, 0, 'YXZ');
@@ -977,7 +1016,8 @@ onMounted(() => {
 
       if (!isPaused && !contextLost && renderer && scene && camera && aircraft) {
         const input = readInput();
-        state = stepFlightPhysics(state, input, INITIAL_THERMALS, dt, RUNWAY_SPEC);
+        const activeRunway = state.phase === 'landing' ? ARRIVAL_RUNWAY_SPEC : RUNWAY_SPEC;
+        state = stepFlightPhysics(state, input, INITIAL_THERMALS, dt, activeRunway);
 
         const ringCheck = checkRingPass(state, rings);
         state = ringCheck.nextState;
@@ -990,20 +1030,67 @@ onMounted(() => {
           emitTelemetryNow(now, true);
         }
 
+        const isLandingPhase = state.phase === 'landing' || state.phase === 'finished';
+        const hasSafeLandingGrade =
+          state.landingEval !== null && state.landingEval.grade !== 'CRASH';
+        const nearRunwaySurface = state.position.y <= 6.5 && isLandingPhase;
+
+        if (isLandingPhase || hasSafeLandingGrade || nearRunwaySurface || state.crashed) {
+          landingGearLocked = true;
+          gearLockedDown = true;
+        }
+
+        if (landingGearLocked || gearLockedDown) {
+          landingGear.deployFactor = 1;
+        } else if (state.phase === 'takeoff') {
+          landingGear.deployFactor = 1;
+        } else {
+          // Voo livre: recolhe acima de 14, baixa se aproximar do solo
+          const targetDeploy = state.position.y <= 14 ? 1 : 0;
+          landingGear.deployFactor +=
+            (targetDeploy - landingGear.deployFactor) * Math.min(1, dt * 6);
+        }
+        const f = landingGearLocked || gearLockedDown ? 1 : landingGear.deployFactor;
+
+        const gearDeployedForLanding = f >= 0.85;
+        const alignedWithRunway = isAlignedWithRunway(state, ARRIVAL_RUNWAY_SPEC);
+        const withinRunwayBounds = isWithinRunwayBounds(state, ARRIVAL_RUNWAY_SPEC);
+
+        const isValidLanding = gearDeployedForLanding && hasSafeLandingGrade && alignedWithRunway;
+        const isPerfectLanding = isValidLanding && withinRunwayBounds;
+
+        if (isValidLanding) {
+          state = {
+            ...state,
+            crashed: false,
+            phase: 'finished',
+          };
+          landingGearLocked = true;
+          gearLockedDown = true;
+          landingGear.deployFactor = 1;
+        }
+
         if (
           !completionEmitted &&
           (state.phase === 'finished' || (state.crashed && state.landingEval))
         ) {
           completionEmitted = true;
+          const outcome = state.crashed
+            ? 'Crash landing'
+            : isPerfectLanding
+              ? 'Simulation completed successfully'
+              : 'Flight finished (score recorded)';
+
           emit('flightCompleted', {
             takeoff: state.takeoffEval,
             landing: state.landingEval,
             totalScore: state.score,
+            outcome,
+            isPerfectLanding,
           });
           emitTelemetryNow(now, true);
         }
 
-        // Destaque da pista e balizas (sempre visíveis para orientação)
         if (beaconGroup) beaconGroup.visible = true;
         if (runwayMesh && runwayMesh.material instanceof THREE.MeshStandardMaterial) {
           const mat = runwayMesh.material;
@@ -1015,12 +1102,14 @@ onMounted(() => {
           }
         }
 
-        // Posição e atitude do avião
-        aircraft.root.position.set(state.position.x, state.position.y, state.position.z);
+        const renderY =
+          landingGearLocked || gearLockedDown || state.crashed
+            ? Math.max(state.position.y, 1.85)
+            : state.position.y;
+        aircraft.root.position.set(state.position.x, renderY, state.position.z);
         euler.set(state.pitch, -state.yaw, -state.roll, 'YXZ');
         aircraft.root.quaternion.setFromEuler(euler);
 
-        // Nuvens de adorno: oculta qualquer nuvem que invada o cone de visão ou a decolagem
         forwardDir.set(0, 0, -1).applyQuaternion(aircraft.root.quaternion).normalize();
         for (const c of clouds) {
           c.group.position.x += c.speed * dt;
@@ -1036,7 +1125,6 @@ onMounted(() => {
           c.group.visible = !(blocksTakeoff || blocksView);
         }
 
-        // Pássaros em círculo + bater de asas
         for (const b of birds) {
           b.angle += b.angularSpeed * dt;
           const x = b.centerX + Math.cos(b.angle) * b.radius;
@@ -1048,24 +1136,20 @@ onMounted(() => {
           b.rightWing.rotation.z = -flap;
         }
 
-        // Anéis ascendentes dentro das térmicas
         for (const tr of thermalRings) {
           tr.phase = (tr.phase + dt * 0.45) % 1;
           tr.mesh.position.y = tr.baseY + tr.phase * tr.height;
         }
 
-        // Trem de pouso: recolhe ao elevar, mostra novamente na aterrissagem
-        const targetDeploy = shouldDeployGear(state) ? 1 : 0;
-        landingGear.deployFactor += (targetDeploy - landingGear.deployFactor) * Math.min(1, dt * 6);
-        const f = landingGear.deployFactor;
+        const displayF = landingGearLocked || gearLockedDown ? 1 : landingGear.deployFactor;
+        landingGear.noseStrut.rotation.x = -(1 - displayF) * (Math.PI * 0.48);
+        landingGear.leftStrut.rotation.z = (1 - displayF) * (Math.PI * 0.45);
+        landingGear.rightStrut.rotation.z = -(1 - displayF) * (Math.PI * 0.45);
+        landingGear.root.scale.setScalar(
+          displayF >= 1 ? 1 : THREE.MathUtils.lerp(0.05, 1, displayF),
+        );
+        landingGear.root.visible = true;
 
-        landingGear.noseStrut.rotation.x = -(1 - f) * (Math.PI * 0.48);
-        landingGear.leftStrut.rotation.z = (1 - f) * (Math.PI * 0.45);
-        landingGear.rightStrut.rotation.z = -(1 - f) * (Math.PI * 0.45);
-        landingGear.root.scale.setScalar(THREE.MathUtils.lerp(0.05, 1, f));
-        landingGear.root.visible = f > 0.06;
-
-        // Giro dos pneus conforme velocidade no solo
         if (state.position.y <= 2.4 && state.speed > 0.2) {
           const wheelSpin = dt * state.speed * 2.2;
           for (const wheel of landingGear.wheels) {
@@ -1073,12 +1157,10 @@ onMounted(() => {
           }
         }
 
-        // Partículas de ar acompanhando a velocidade
         airPoints.position.set(state.position.x, state.position.y, state.position.z);
         airPoints.rotation.y = -state.yaw;
         airMat.opacity = Math.min(0.75, 0.22 + (state.speed / 55) * 0.45);
 
-        // Hélice, chama de boost e rastros das asas
         aircraft.propeller.rotation.z += dt * (28 + state.speed * 0.9);
 
         const boostActive = input.boost && state.boostEnergy > 2 && !state.crashed;
@@ -1097,14 +1179,11 @@ onMounted(() => {
         leftTrailMat.opacity += (trailIntensity - leftTrailMat.opacity) * Math.min(1, dt * 8);
         rightTrailMat.opacity = leftTrailMat.opacity;
 
-        // Mar e montanhas acompanham o centro horizontal do voo
         sea.position.set(state.position.x, 0, state.position.z);
         mountains.position.set(state.position.x * 0.25, 0, state.position.z * 0.25);
 
-        // Sol acompanha parcialmente o horizonte
         sunGroup.position.set(state.position.x + 240, 210, state.position.z - 560);
 
-        // Câmera com FOV dinâmico no boost e enquadramento de pista
         const targetFov = boostActive ? 68 : 60;
         if (Math.abs(camera.fov - targetFov) > 0.05) {
           camera.fov += (targetFov - camera.fov) * Math.min(1, dt * 5);
@@ -1124,7 +1203,7 @@ onMounted(() => {
         const lookAheadDist = 14;
         camera.lookAt(
           aircraft.root.position.x + Math.sin(state.yaw) * lookAheadDist,
-          aircraft.root.position.y + 1.5,
+          aircraft.root.position.y + 0.4,
           aircraft.root.position.z - Math.cos(state.yaw) * lookAheadDist,
         );
 
@@ -1163,6 +1242,7 @@ onBeforeUnmount(() => {
 
   aircraft?.dispose();
   aircraft = null;
+  landingGearRef = null;
 
   scene?.traverse((obj) => {
     if (obj instanceof THREE.Mesh || obj instanceof THREE.Points) {

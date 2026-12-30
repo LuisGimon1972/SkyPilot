@@ -187,7 +187,7 @@ export function stepFlightPhysics(
   const targetPitch = pitchCmd * 0.65;
 
   const roll = lerp(state.roll, targetRoll, safeDt * (rollCmd !== 0 ? 9.5 : 4.5));
-  const pitch = lerp(state.pitch, targetPitch, safeDt * (pitchCmd !== 0 ? 7 : 4));
+  const pitch = lerp(state.pitch, targetPitch, safeDt * (pitchCmd !== 0 ? 7 : 5.5));
 
   // Curva coordenada no mesmo sentido do rollCmd
   const bankTurn = roll * 1.45;
@@ -221,9 +221,14 @@ export function stepFlightPhysics(
     }
   }
 
-  const gravityDrop = 2.4;
+  // Altitude hold em voo livre quando o comando de pitch está neutro
+  const isAltitudeHold = state.phase === 'airborne' && pitchCmd === 0;
+  const gravityDrop = isAltitudeHold ? 0 : 2.4;
+
   const vx = forwardX * speed + windX;
-  const vy = forwardY * speed + windY - gravityDrop;
+  const vy = isAltitudeHold
+    ? lerp(state.velocity.y, windY, safeDt * 10)
+    : forwardY * speed + windY - gravityDrop;
   const vz = forwardZ * speed + windZ;
 
   const nextY = state.position.y + vy * safeDt;
