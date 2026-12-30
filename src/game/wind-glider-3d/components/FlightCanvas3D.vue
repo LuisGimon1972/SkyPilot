@@ -29,6 +29,7 @@ import {
 } from '../config/flight.config';
 import { checkRingPass, evaluateLandingAttempt, stepFlightPhysics } from '../engine/flight';
 import type {
+  CrashReason,
   FlightEvaluation,
   FlightInput,
   FlightRing,
@@ -38,8 +39,6 @@ import type {
   RunwaySpec,
 } from '../types/flight.types';
 import { createAircraftRig, type AircraftRig } from './aircraftMesh';
-
-type CrashReason = 'mountain' | 'runway' | 'takeoff';
 
 type FlightCompletedPayload = FlightEvaluation & {
   outcome?: string;
@@ -96,11 +95,12 @@ let lastTelemetryTime = 0;
 let lastTelemetryPhase: FlightState['phase'] | null = null;
 let lastTelemetryCrashed = false;
 
-// Brake & tire touchdown audio (Web Audio API)
+// Brake & tire touchdown audio (Web Audio API — buffers pré-alocados)
 let audioCtx: AudioContext | null = null;
 let brakeSource: AudioBufferSourceNode | null = null;
 let brakeFilter: BiquadFilterNode | null = null;
 let brakeGain: GainNode | null = null;
+let touchdownNoiseBuffer: AudioBuffer | null = null;
 let brakeAudioReady = false;
 let touchdownSoundPlayed = false;
 let prevAltitudeForSound = INITIAL_FLIGHT_STATE.position.y;
@@ -163,6 +163,14 @@ function createBandpassFilter(ctx: AudioContext, freq: number, q: number): Biqua
   return filter;
 }
 
+function createAudioCtx(AudioContextCtor: typeof AudioContext): AudioContext {
+  try {
+    return new AudioContextCtor({ latencyHint: 'interactive' });
+  } catch {
+    return new AudioContextCtor();
+  }
+}
+
 function initBrakeAudio(): void {
   if (brakeAudioReady || typeof window === 'undefined') return;
   const AudioContextCtor =
@@ -170,45 +178,59 @@ function initBrakeAudio(): void {
     (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
   if (!AudioContextCtor) return;
 
-  const ctx = new AudioContextCtor();
-  const bufferSize = ctx.sampleRate * 2;
-  const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-  const data = buffer.getChannelData(0);
-  for (let i = 0; i < bufferSize; i++) {
-    data[i] = Math.random() * 2 - 1;
+  const ctx = createAudioCtx(AudioContextCtor);
+  const now = ctx.currentTime;
+
+  // Buffer contínuo de 1s (mono) para o freio
+  const brakeLength = ctx.sampleRate;
+  const brakeBuffer = ctx.createBuffer(1, brakeLength, ctx.sampleRate);
+  const brakeData = brakeBuffer.getChannelData(0);
+  for (let i = 0; i < brakeLength; i++) {
+    brakeData[i] = Math.random() * 2 - 1;
+  }
+
+  // Buffer curto pré-alocado de 0.14s para o toque do pneu
+  const touchLength = Math.max(1, Math.floor(ctx.sampleRate * 0.14));
+  const touchBuffer = ctx.createBuffer(1, touchLength, ctx.sampleRate);
+  const touchData = touchBuffer.getChannelData(0);
+  for (let i = 0; i < touchLength; i++) {
+    touchData[i] = (Math.random() * 2 - 1) * (1 - i / touchLength);
   }
 
   const source = ctx.createBufferSource();
-  source.buffer = buffer;
+  source.buffer = brakeBuffer;
   source.loop = true;
 
   const filter = createBandpassFilter(ctx, 950, 1.4);
 
   const gain = ctx.createGain();
-  gain.gain.value = 0;
+  gain.gain.setValueAtTime(0, now);
 
   source.connect(filter);
   filter.connect(gain);
   gain.connect(ctx.destination);
-  source.start();
+  source.start(now);
 
   audioCtx = ctx;
   brakeSource = source;
   brakeFilter = filter;
   brakeGain = gain;
+  touchdownNoiseBuffer = touchBuffer;
   brakeAudioReady = true;
 }
 
 function unlockAndResumeBrakeAudio(): void {
   initBrakeAudio();
   if (audioCtx?.state === 'suspended') {
-    void audioCtx.resume();
+    void audioCtx.resume().catch(() => {});
   }
 }
 
 function muteBrakeAudio(): void {
   if (brakeGain && audioCtx) {
-    brakeGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.04);
+    const now = audioCtx.currentTime;
+    brakeGain.gain.cancelScheduledValues(now);
+    brakeGain.gain.setTargetAtTime(0, now, 0.012);
   }
 }
 
@@ -229,24 +251,21 @@ function playTireTouchdownSound(speedMs: number): void {
   osc.start(now);
   osc.stop(now + 0.19);
 
-  const bufferSize = Math.floor(audioCtx.sampleRate * 0.14);
-  const noiseBuffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
-  const data = noiseBuffer.getChannelData(0);
-  for (let i = 0; i < bufferSize; i++) {
-    data[i] = (Math.random() * 2 - 1) * (1 - i / bufferSize);
+  if (touchdownNoiseBuffer) {
+    const noise = audioCtx.createBufferSource();
+    noise.buffer = touchdownNoiseBuffer;
+
+    const filter = createBandpassFilter(audioCtx, 1400, 2.2);
+    const nGain = audioCtx.createGain();
+    nGain.gain.setValueAtTime(0.14 * intensity, now);
+    nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+
+    noise.connect(filter);
+    filter.connect(nGain);
+    nGain.connect(audioCtx.destination);
+    noise.start(now);
+    noise.stop(now + 0.15);
   }
-  const noise = audioCtx.createBufferSource();
-  noise.buffer = noiseBuffer;
-
-  const filter = createBandpassFilter(audioCtx, 1400, 2.2);
-  const nGain = audioCtx.createGain();
-  nGain.gain.setValueAtTime(0.14 * intensity, now);
-  nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
-
-  noise.connect(filter);
-  filter.connect(nGain);
-  nGain.connect(audioCtx.destination);
-  noise.start(now);
 }
 
 function disposeBrakeAudio(): void {
@@ -259,6 +278,7 @@ function disposeBrakeAudio(): void {
   brakeSource = null;
   brakeFilter = null;
   brakeGain = null;
+  touchdownNoiseBuffer = null;
   brakeAudioReady = false;
 }
 
@@ -767,6 +787,7 @@ function emitTelemetryNow(now: number, force = false): void {
   lastTelemetryCrashed = state.crashed;
 
   const braking = state.phase === 'landing' && state.position.y <= 2.5 && state.speed > 0.8;
+  const reason: CrashReason | null = mountainCrashActive ? 'mountain' : (state.crashReason ?? null);
 
   emit('telemetry', {
     speed: Math.round(state.speed * 3.6),
@@ -777,9 +798,10 @@ function emitTelemetryNow(now: number, force = false): void {
     ringsCleared: state.ringsCleared,
     totalRings: rings.length,
     crashed: state.crashed,
+    crashReason: reason,
     phase: state.phase,
-    takeoffRating: state.takeoffEval?.rating ?? null,
-    landingGrade: state.landingEval?.grade ?? null,
+    takeoffRating: mountainCrashActive ? null : (state.takeoffEval?.rating ?? null),
+    landingGrade: mountainCrashActive ? null : (state.landingEval?.grade ?? null),
     braking,
   });
 }
@@ -1279,8 +1301,9 @@ onMounted(() => {
           const targetGain = isBrakingWithMotion ? (0.04 + speedNorm * 0.14) * groundFactor : 0;
           const targetFreq = 520 + speedNorm * 780;
 
-          brakeGain.gain.setTargetAtTime(targetGain, nowAudio, 0.06);
-          brakeFilter.frequency.setTargetAtTime(targetFreq, nowAudio, 0.08);
+          brakeGain.gain.cancelScheduledValues(nowAudio);
+          brakeGain.gain.setTargetAtTime(targetGain, nowAudio, 0.015);
+          brakeFilter.frequency.setTargetAtTime(targetFreq, nowAudio, 0.025);
         }
 
         const activeRunway =
@@ -1326,6 +1349,7 @@ onMounted(() => {
             speed: 0,
             velocity: { x: 0, y: 0, z: 0 },
             crashed: true,
+            crashReason: 'mountain',
             landingEval: null,
           };
         }
@@ -1352,7 +1376,6 @@ onMounted(() => {
           !mountainCrashActive
         ) {
           touchdownSoundPlayed = true;
-          unlockAndResumeBrakeAudio();
           playTireTouchdownSound(state.speed);
         }
         prevAltitudeForSound = state.position.y;
@@ -1448,6 +1471,7 @@ onMounted(() => {
             pitch: 0,
             roll: 0,
             crashed: false,
+            crashReason: null,
             phase: 'finished',
             landingEval: approvedLandingEval,
             score: state.score + nextDelta,
@@ -1465,6 +1489,7 @@ onMounted(() => {
             pitch: 0,
             roll: 0,
             crashed: false,
+            crashReason: null,
             phase: 'finished',
           };
         }
@@ -1498,14 +1523,15 @@ onMounted(() => {
                 ? 'Simulation completed successfully'
                 : 'Flight finished — you can do better!';
 
-            emit('flightCompleted', {
+            const payload: FlightCompletedPayload = {
               takeoff: state.takeoffEval,
               landing: crashLandingEval,
               totalScore: state.score,
               outcome,
               isPerfectLanding,
-              crashReason: state.crashed ? 'runway' : undefined,
-            });
+              ...(state.crashed ? { crashReason: state.crashReason ?? 'runway' } : {}),
+            };
+            emit('flightCompleted', payload);
             emitTelemetryNow(now, true);
           }
         }

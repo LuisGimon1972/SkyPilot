@@ -1,5 +1,13 @@
 import * as THREE from 'three';
 
+export interface AircraftStyleOptions {
+  variant?: 'day-prop' | 'night-interceptor';
+  bodyHex?: number;
+  accentHex?: number;
+  cockpitHex?: number;
+  trailHex?: number;
+}
+
 export interface AircraftRig {
   root: THREE.Group;
   propeller: THREE.Mesh;

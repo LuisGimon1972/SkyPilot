@@ -11,8 +11,8 @@ function readInitialMute(): boolean {
   }
 }
 
-function createNoiseBuffer(audio: AudioContext, seconds = 2): AudioBuffer {
-  const length = Math.floor(audio.sampleRate * seconds);
+function createNoiseBuffer(audio: AudioContext, seconds = 1.5): AudioBuffer {
+  const length = Math.max(1, Math.floor(audio.sampleRate * seconds));
   const buffer = audio.createBuffer(1, length, audio.sampleRate);
   const data = buffer.getChannelData(0);
   let lastOut = 0;
@@ -46,6 +46,7 @@ export function useFlightAudio() {
   let windGain: GainNode | null = null;
 
   const pendingTimers = new Set<number>();
+  let isDisposed = false;
 
   function createAudioContext(AudioCtx: typeof AudioContext): AudioContext {
     try {
@@ -55,8 +56,8 @@ export function useFlightAudio() {
     }
   }
 
-  function ensureContext(): AudioContext | null {
-    if (typeof window === 'undefined') return null;
+  function ensureContext(resumeNow = true): AudioContext | null {
+    if (typeof window === 'undefined' || isDisposed) return null;
     const AudioCtx =
       window.AudioContext ||
       (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
@@ -65,22 +66,41 @@ export function useFlightAudio() {
     if (!ctx) {
       ctx = createAudioContext(AudioCtx);
       masterGain = ctx.createGain();
-      masterGain.gain.value = isMuted.value ? 0 : 1;
+      masterGain.gain.setValueAtTime(isMuted.value ? 0 : 1, ctx.currentTime);
       masterGain.connect(ctx.destination);
     }
-    if (ctx.state === 'suspended') {
-      void ctx.resume();
+
+    if (resumeNow && ctx.state === 'suspended') {
+      void ctx.resume().catch(() => {
+        // aguarda próximo gesto do usuário
+      });
     }
     return ctx;
   }
 
+  function unlockAudio(): void {
+    const audio = ensureContext(true);
+    if (!audio || !masterGain) return;
+
+    // Pulso silencioso de 1 amostra para destravar saída em alguns browsers/WebViews
+    if (audio.state === 'running') {
+      const now = audio.currentTime;
+      const osc = audio.createOscillator();
+      const gain = audio.createGain();
+      gain.gain.setValueAtTime(0.00001, now);
+      osc.connect(gain);
+      gain.connect(masterGain);
+      osc.start(now);
+      osc.stop(now + 0.005);
+    }
+  }
+
   function startEngineLoop(): void {
-    const audio = ensureContext();
+    const audio = ensureContext(true);
     if (!audio || !masterGain || oscLow) return;
 
     const now = audio.currentTime;
 
-    // Motor: sub/fundamental + harmônico + filtro passa-baixa
     engineFilter = audio.createBiquadFilter();
     engineFilter.type = 'lowpass';
     engineFilter.frequency.setValueAtTime(240, now);
@@ -109,8 +129,7 @@ export function useFlightAudio() {
     oscLow.start(now);
     oscHarmonic.start(now);
 
-    // Vento / ar contínuo
-    const noiseBuffer = createNoiseBuffer(audio, 2);
+    const noiseBuffer = createNoiseBuffer(audio, 1.5);
     windSource = audio.createBufferSource();
     windSource.buffer = noiseBuffer;
     windSource.loop = true;
@@ -130,20 +149,20 @@ export function useFlightAudio() {
   }
 
   function updateEnginePitch(speedKmh: number, inThermal: boolean): void {
-    if (!ctx || !oscLow || !oscHarmonic || !engineFilter || !engineGain) return;
+    if (!ctx || !oscLow || !oscHarmonic || !engineFilter || !engineGain || isDisposed) return;
     const now = ctx.currentTime;
     const normSpeed = Math.max(0, Math.min(1.6, speedKmh / 140));
 
     const baseFreq = 52 + speedKmh * 0.42 + (inThermal ? 10 : 0);
-    oscLow.frequency.setTargetAtTime(baseFreq, now, 0.025);
-    oscHarmonic.frequency.setTargetAtTime(baseFreq * 2.01, now, 0.025);
+    oscLow.frequency.setTargetAtTime(baseFreq, now, 0.015);
+    oscHarmonic.frequency.setTargetAtTime(baseFreq * 2.01, now, 0.015);
 
-    engineFilter.frequency.setTargetAtTime(220 + normSpeed * 620, now, 0.03);
-    engineGain.gain.setTargetAtTime(0.028 + normSpeed * 0.025, now, 0.03);
+    engineFilter.frequency.setTargetAtTime(220 + normSpeed * 620, now, 0.018);
+    engineGain.gain.setTargetAtTime(0.028 + normSpeed * 0.025, now, 0.018);
 
     if (windFilter && windGain) {
-      windFilter.frequency.setTargetAtTime(inThermal ? 1050 : 420 + normSpeed * 520, now, 0.04);
-      windGain.gain.setTargetAtTime(inThermal ? 0.055 : 0.01 + normSpeed * 0.025, now, 0.04);
+      windFilter.frequency.setTargetAtTime(inThermal ? 1050 : 420 + normSpeed * 520, now, 0.025);
+      windGain.gain.setTargetAtTime(inThermal ? 0.055 : 0.01 + normSpeed * 0.025, now, 0.025);
     }
   }
 
@@ -156,7 +175,7 @@ export function useFlightAudio() {
     type: OscillatorType = 'sine',
     peakGain = 0.08,
   ): void {
-    if (!masterGain) return;
+    if (!masterGain || isDisposed) return;
     const startAt = audio.currentTime + Math.max(0, startOffsetSec);
     const osc = audio.createOscillator();
     const gain = audio.createGain();
@@ -166,13 +185,48 @@ export function useFlightAudio() {
     osc.frequency.exponentialRampToValueAtTime(Math.max(20, endFreq), startAt + duration);
 
     gain.gain.setValueAtTime(0.0001, startAt);
-    gain.gain.linearRampToValueAtTime(peakGain, startAt + 0.008);
-    gain.gain.exponentialRampToValueAtTime(0.0001, startAt + duration + 0.03);
+    gain.gain.linearRampToValueAtTime(peakGain, startAt + 0.003);
+    gain.gain.exponentialRampToValueAtTime(0.0001, startAt + duration + 0.02);
 
     osc.connect(gain);
     gain.connect(masterGain);
     osc.start(startAt);
-    osc.stop(startAt + duration + 0.04);
+    osc.stop(startAt + duration + 0.03);
+  }
+
+  function triggerWhenRunning(audio: AudioContext, fn: () => void): void {
+    if (isMuted.value || ctx !== audio || isDisposed) return;
+    if (audio.state === 'running') {
+      fn();
+      return;
+    }
+
+    let fired = false;
+    let timerId: number | null = null;
+
+    const runOnce = () => {
+      if (fired || isMuted.value || ctx !== audio || isDisposed) return;
+      fired = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+        pendingTimers.delete(timerId);
+        timerId = null;
+      }
+      fn();
+    };
+
+    timerId = window.setTimeout(() => {
+      if (timerId !== null) pendingTimers.delete(timerId);
+      runOnce();
+    }, 10);
+    pendingTimers.add(timerId);
+
+    void audio
+      .resume()
+      .then(runOnce)
+      .catch(() => {
+        // fallback do timer já agendado
+      });
   }
 
   function playTone(
@@ -183,19 +237,12 @@ export function useFlightAudio() {
     peakGain = 0.08,
   ): void {
     if (isMuted.value) return;
-    const audio = ensureContext();
+    const audio = ensureContext(false);
     if (!audio) return;
 
-    if (audio.state === 'suspended') {
-      void audio.resume().then(() => {
-        if (!isMuted.value && ctx === audio) {
-          scheduleTone(audio, 0, startFreq, endFreq, duration, type, peakGain);
-        }
-      });
-      return;
-    }
-
-    scheduleTone(audio, 0, startFreq, endFreq, duration, type, peakGain);
+    triggerWhenRunning(audio, () => {
+      scheduleTone(audio, 0, startFreq, endFreq, duration, type, peakGain);
+    });
   }
 
   function playRingTone(): void {
@@ -212,28 +259,13 @@ export function useFlightAudio() {
 
   function playVictoryTone(): void {
     if (isMuted.value) return;
-    const audio = ensureContext();
+    const audio = ensureContext(false);
     if (!audio) return;
 
-    let fired = false;
-    const triggerSequence = () => {
-      if (fired || isMuted.value || ctx !== audio) return;
-      fired = true;
+    triggerWhenRunning(audio, () => {
       scheduleTone(audio, 0, 587.33, 880, 0.18, 'triangle', 0.08);
       scheduleTone(audio, 0.13, 880, 1174.66, 0.24, 'sine', 0.08);
-    };
-
-    if (audio.state === 'suspended') {
-      const timerId = window.setTimeout(() => {
-        pendingTimers.delete(timerId);
-        triggerSequence();
-      }, 25);
-      pendingTimers.add(timerId);
-      void audio.resume().then(triggerSequence);
-      return;
-    }
-
-    triggerSequence();
+    });
   }
 
   function playLandingTone(grade: LandingGrade): void {
@@ -256,7 +288,9 @@ export function useFlightAudio() {
       // ignora bloqueio de storage
     }
     if (masterGain && ctx) {
-      masterGain.gain.setTargetAtTime(value ? 0 : 1, ctx.currentTime, 0.02);
+      const now = ctx.currentTime;
+      masterGain.gain.cancelScheduledValues(now);
+      masterGain.gain.setTargetAtTime(value ? 0 : 1, now, 0.004);
     }
   }
 
@@ -265,6 +299,8 @@ export function useFlightAudio() {
   }
 
   onBeforeUnmount(() => {
+    isDisposed = true;
+
     for (const timerId of pendingTimers) {
       window.clearTimeout(timerId);
     }
@@ -298,6 +334,7 @@ export function useFlightAudio() {
 
   return {
     isMuted,
+    unlockAudio,
     setMuted,
     toggleMute,
     startEngineLoop,
