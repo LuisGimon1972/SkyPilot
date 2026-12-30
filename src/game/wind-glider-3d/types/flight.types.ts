@@ -25,9 +25,12 @@ export interface FlightInput {
   roll: number; // -1..1
   yaw: number; // -1..1
   boost: boolean;
+  brake?: boolean;
 }
 
 export type FlightPhase = 'takeoff' | 'airborne' | 'landing' | 'finished';
+
+export type CrashReason = 'mountain' | 'runway' | 'takeoff' | 'terrain';
 
 export interface RunwaySpec {
   /** Centro da pista no plano XZ */
@@ -67,6 +70,9 @@ export interface FlightEvaluation {
   takeoff: TakeoffEvaluation | null;
   landing: LandingEvaluation | null;
   totalScore: number;
+  outcome?: string;
+  isPerfectLanding?: boolean;
+  crashReason?: CrashReason;
 }
 
 export interface FlightState {
@@ -81,6 +87,7 @@ export interface FlightState {
   score: number;
   ringsCleared: number;
   crashed: boolean;
+  crashReason?: CrashReason | null;
   phase: FlightPhase;
   takeoffEval: TakeoffEvaluation | null;
   landingEval: LandingEvaluation | null;
@@ -95,7 +102,9 @@ export interface FlightTelemetry {
   ringsCleared: number;
   totalRings: number;
   crashed: boolean;
+  crashReason?: CrashReason | null;
   phase: FlightPhase;
   takeoffRating: TakeoffRating | null;
   landingGrade: LandingGrade | null;
+  braking?: boolean;
 }

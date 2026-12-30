@@ -1,15 +1,120 @@
-import type { FlightInput, FlightRing, FlightState, ThermalZone } from '../types/flight.types';
+import type {
+  FlightInput,
+  FlightRing,
+  FlightState,
+  LandingEvaluation,
+  RunwaySpec,
+  ThermalZone,
+} from '../types/flight.types';
+import { ARRIVAL_TOUCHDOWN_TOLERANCE } from '../config/flight.config';
 
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
+
+function normalizeAngle(angle: number): number {
+  let a = (angle + Math.PI) % (Math.PI * 2);
+  if (a < 0) a += Math.PI * 2;
+  return a - Math.PI;
+}
+
+function getRunwayLocalCoords(
+  x: number,
+  z: number,
+  runway: RunwaySpec,
+): { localX: number; localZ: number } {
+  const dx = x - runway.x;
+  const dz = z - runway.z;
+  const cosH = Math.cos(runway.heading);
+  const sinH = Math.sin(runway.heading);
+
+  return {
+    localX: dx * cosH - dz * sinH,
+    localZ: dx * sinH + dz * cosH,
+  };
+}
+
+function isOnRunway(
+  x: number,
+  z: number,
+  yaw: number,
+  roll: number,
+  runway?: RunwaySpec,
+  forTouchdown = false,
+): boolean {
+  if (!runway) return false;
+
+  const { localX, localZ } = getRunwayLocalCoords(x, z, runway);
+  const widthFactor = forTouchdown ? ARRIVAL_TOUCHDOWN_TOLERANCE.lateralMultiplier : 0.85;
+  const halfLength = runway.length * 0.5;
+  const minZ = forTouchdown
+    ? -(halfLength + ARRIVAL_TOUCHDOWN_TOLERANCE.extraRunoutM)
+    : -halfLength * 0.85;
+  const maxZ = forTouchdown
+    ? halfLength + ARRIVAL_TOUCHDOWN_TOLERANCE.extraApproachM
+    : halfLength * 0.85;
+
+  const withinBounds =
+    Math.abs(localX) <= runway.width * 0.5 * widthFactor && localZ >= minZ && localZ <= maxZ;
+
+  const directErr = Math.abs(normalizeAngle(yaw - runway.heading));
+  const recipErr = Math.abs(normalizeAngle(yaw - (runway.heading + Math.PI)));
+  const maxHeading = forTouchdown
+    ? ARRIVAL_TOUCHDOWN_TOLERANCE.maxHeadingErrorRad
+    : (25 * Math.PI) / 180;
+  const maxRoll = forTouchdown ? ARRIVAL_TOUCHDOWN_TOLERANCE.maxRollErrorRad : (22 * Math.PI) / 180;
+
+  return Math.min(directErr, recipErr) <= maxHeading && Math.abs(roll) <= maxRoll && withinBounds;
+}
+
+export function evaluateLandingAttempt(
+  state: FlightState,
+  runway?: RunwaySpec,
+  ignorePriorCrash = false,
+): LandingEvaluation {
+  const runwaySafe = isOnRunway(
+    state.position.x,
+    state.position.z,
+    state.yaw,
+    state.roll,
+    runway,
+    true,
+  );
+  const maxSpeedMs = ARRIVAL_TOUCHDOWN_TOLERANCE.maxTouchdownSpeedKmh / 3.6;
+  const hardImpact =
+    state.velocity.y < -ARRIVAL_TOUCHDOWN_TOLERANCE.maxSinkRateMs || state.speed > maxSpeedMs;
+
+  if ((!ignorePriorCrash && state.crashed) || !runwaySafe || hardImpact) {
+    return {
+      grade: 'CRASH',
+      scoreDelta: 0,
+      verticalSpeed: state.velocity.y,
+      touchdownSpeed: state.speed,
+      aligned: runwaySafe,
+      onRunway: runwaySafe,
+      summary: 'Colisão durante o voo ou pouso.',
+    };
+  }
+
+  const grade = state.speed <= 19.5 ? 'A' : 'B';
+  return {
+    grade,
+    scoreDelta: grade === 'A' ? 420 : 340,
+    verticalSpeed: state.velocity.y,
+    touchdownSpeed: state.speed,
+    aligned: true,
+    onRunway: true,
+    summary: 'Toque na pista dentro dos limites.',
+  };
+}
 
 export function stepFlightPhysics(
   state: FlightState,
   input: FlightInput,
   thermals: ThermalZone[],
   dt: number,
+  runway?: RunwaySpec,
 ): FlightState {
-  if (state.crashed) return state;
+  if (state.crashed || state.phase === 'finished') return state;
 
   const safeDt = Math.min(dt, 0.05);
   const turnSpeed = 2.4;
@@ -29,13 +134,18 @@ export function stepFlightPhysics(
   const bankTurn = roll * 1.35;
   const yaw = state.yaw + (yawCmd * turnSpeed + bankTurn) * safeDt;
 
-  const wantsBoost = input.boost && state.boostEnergy > 2;
+  const wantsBoost = input.boost && state.boostEnergy > 2 && !input.brake;
   const boostEnergy = wantsBoost
     ? Math.max(0, state.boostEnergy - 28 * safeDt)
     : Math.min(100, state.boostEnergy + 12 * safeDt);
 
   const baseSpeed = wantsBoost ? 46 : 28;
-  const speed = lerp(state.speed, baseSpeed, safeDt * 3.5);
+  let speed = lerp(state.speed, baseSpeed, safeDt * 3.5);
+
+  if (input.brake) {
+    const onGround = state.position.y <= 2.5;
+    speed = Math.max(0, speed - (onGround ? 28 : 12) * safeDt);
+  }
 
   const cosPitch = Math.cos(pitch);
   const forwardX = Math.sin(yaw) * cosPitch;
@@ -63,22 +173,40 @@ export function stepFlightPhysics(
   }
 
   const vx = forwardX * speed + windX;
-  const vy = forwardY * speed + windY - 1.4 * safeDt;
+  const vy = forwardY * speed + windY - 9.81 * 0.14 * safeDt;
   const vz = forwardZ * speed + windZ;
 
+  const nextX = state.position.x + vx * safeDt;
+  const nextZ = state.position.z + vz * safeDt;
   const nextY = state.position.y + vy * safeDt;
-  const crashed = nextY <= 1.2;
+
+  const touchesGround = nextY <= 1.2;
+  const runwaySafe = isOnRunway(nextX, nextZ, yaw, roll, runway, true);
+  const maxSpeedMs = ARRIVAL_TOUCHDOWN_TOLERANCE.maxTouchdownSpeedKmh / 3.6;
+  const hardImpact = vy < -ARRIVAL_TOUCHDOWN_TOLERANCE.maxSinkRateMs || speed > maxSpeedMs;
+
+  const crashed = touchesGround && (!runwaySafe || hardImpact);
+  const isLandingTouchdown = touchesGround && !crashed;
+
+  const nextPhase: FlightState['phase'] = crashed
+    ? state.phase
+    : isLandingTouchdown
+      ? 'landing'
+      : state.phase === 'landing' && nextY > 4
+        ? 'airborne'
+        : state.phase;
 
   return {
     ...state,
+    phase: nextPhase,
     position: {
-      x: state.position.x + vx * safeDt,
-      y: Math.max(1.2, nextY),
-      z: state.position.z + vz * safeDt,
+      x: nextX,
+      y: Math.max(1.0, nextY),
+      z: nextZ,
     },
     velocity: { x: vx, y: vy, z: vz },
-    pitch,
-    roll,
+    pitch: isLandingTouchdown ? 0 : pitch,
+    roll: isLandingTouchdown ? 0 : roll,
     yaw,
     speed,
     boostEnergy: inThermal ? Math.min(100, boostEnergy + 18 * safeDt) : boostEnergy,

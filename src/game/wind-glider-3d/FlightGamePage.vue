@@ -63,6 +63,7 @@
       <div class="row q-gutter-xs">
         <q-btn
           unelevated
+          style="touch-action: none"
           label="Pitch +"
           @pointerdown="setTouch('pitch', 1)"
           @pointerup="clearTouch('pitch')"
@@ -71,6 +72,7 @@
         />
         <q-btn
           unelevated
+          style="touch-action: none"
           label="Pitch -"
           @pointerdown="setTouch('pitch', -1)"
           @pointerup="clearTouch('pitch')"
@@ -82,6 +84,7 @@
       <div class="row q-gutter-xs">
         <q-btn
           unelevated
+          style="touch-action: none"
           label="Roll L"
           @pointerdown="setTouch('roll', -1)"
           @pointerup="clearTouch('roll')"
@@ -90,6 +93,7 @@
         />
         <q-btn
           unelevated
+          style="touch-action: none"
           label="Roll R"
           @pointerdown="setTouch('roll', 1)"
           @pointerup="clearTouch('roll')"
@@ -98,6 +102,7 @@
         />
         <q-btn
           unelevated
+          style="touch-action: none"
           color="amber-7"
           text-color="dark"
           label="Boost"
@@ -155,6 +160,8 @@
         </q-card-actions>
       </q-card>
     </q-dialog>
+
+    <canvas ref="confettiCanvasRef" class="victory-confetti-canvas" />
   </q-page>
 </template>
 
@@ -169,6 +176,18 @@ type FlightCompletedPayload = FlightEvaluation & {
   outcome?: string;
   isPerfectLanding?: boolean;
 };
+
+interface ConfettiPiece {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  size: number;
+  rotation: number;
+  vRot: number;
+  color: string;
+  opacity: number;
+}
 
 const {
   isMuted,
@@ -186,6 +205,13 @@ const hasPlayedEndAudio = ref(false);
 const lastEvaluation = ref<FlightCompletedPayload | null>(null);
 const touchInput = reactive<Partial<FlightInput>>({});
 
+const confettiCanvasRef = ref<HTMLCanvasElement | null>(null);
+let confettiRafId: number | null = null;
+let confettiPieces: ConfettiPiece[] = [];
+let confettiStopAt = 0;
+
+const CONFETTI_COLORS = ['#facc15', '#38bdf8', '#4ade80', '#fb7185', '#c084fc', '#fb923c'];
+
 const telemetry = reactive<FlightTelemetry>({
   speed: 0,
   altitude: 1,
@@ -198,6 +224,7 @@ const telemetry = reactive<FlightTelemetry>({
   phase: 'takeoff',
   takeoffRating: null,
   landingGrade: null,
+  braking: false,
 });
 
 const phaseLabelMap: Record<FlightTelemetry['phase'], string> = {
@@ -226,15 +253,22 @@ const phaseLabel = computed(() => phaseLabelMap[telemetry.phase]);
 const phaseChipColor = computed(() => phaseColorMap[telemetry.phase]);
 const phaseHint = computed(() => phaseHintMap[telemetry.phase]);
 
-const isCrashOutcome = computed(
-  () =>
-    telemetry.crashed ||
-    lastEvaluation.value?.landing?.grade === 'CRASH' ||
-    telemetry.landingGrade === 'CRASH',
+const allRingsCleared = computed(
+  () => telemetry.totalRings > 0 && telemetry.ringsCleared >= telemetry.totalRings,
 );
+
+const isCrashOutcome = computed(() => {
+  const evalLanding = lastEvaluation.value?.landing;
+  if (evalLanding && evalLanding.grade !== 'CRASH' && !telemetry.crashed) {
+    return false;
+  }
+  return telemetry.crashed || evalLanding?.grade === 'CRASH' || telemetry.landingGrade === 'CRASH';
+});
 
 const isPerfectLandingSuccess = computed(() => {
   if (isCrashOutcome.value) return false;
+  if (!allRingsCleared.value) return false;
+
   if (typeof lastEvaluation.value?.isPerfectLanding === 'boolean') {
     return lastEvaluation.value.isPerfectLanding;
   }
@@ -244,18 +278,104 @@ const isPerfectLandingSuccess = computed(() => {
 const summaryTitle = computed(() => {
   if (isCrashOutcome.value) return 'Crash landing';
   if (isPerfectLandingSuccess.value) return 'Simulation completed successfully';
-  return lastEvaluation.value?.outcome || 'Flight finished (score recorded)';
+  return 'Flight finished — you can do better!';
 });
 
 const summarySubtitle = computed(() => {
   if (isCrashOutcome.value) {
-    return 'Touchdown or rollout did not stay within runway limits.';
+    return (
+      lastEvaluation.value?.landing?.summary ||
+      'Touchdown or rollout did not stay within runway limits.'
+    );
   }
   if (isPerfectLandingSuccess.value) {
-    return 'Gear stayed locked down, touchdown was smooth, aligned, and within runway bounds.';
+    return 'All 4 checkpoints cleared, gear stayed locked down, and touchdown was smooth, aligned, and within runway bounds.';
   }
-  return 'Score recorded and landing gear stayed locked down. Complete all 4 landing checkpoints (gear, smooth touch, alignment, and runway bounds) for a perfect victory.';
+  return `Score recorded! You cleared ${telemetry.ringsCleared}/${telemetry.totalRings} checkpoints. Hit all ${telemetry.totalRings} rings and keep a clean landing to complete the simulation successfully.`;
 });
+
+function stopConfetti() {
+  if (confettiRafId !== null) {
+    window.cancelAnimationFrame(confettiRafId);
+    confettiRafId = null;
+  }
+  confettiPieces = [];
+  const canvas = confettiCanvasRef.value;
+  const ctx = canvas?.getContext('2d');
+  if (canvas && ctx) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
+}
+
+function launchVictoryConfetti(durationMs = 4200) {
+  const canvas = confettiCanvasRef.value;
+  if (!canvas || typeof window === 'undefined') return;
+
+  stopConfetti();
+
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  canvas.width = Math.floor(width * dpr);
+  canvas.height = Math.floor(height * dpr);
+
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const count = 130;
+  confettiPieces = Array.from({ length: count }, (_, i) => {
+    const fromLeft = i % 2 === 0;
+    return {
+      x: fromLeft ? width * (0.1 + Math.random() * 0.25) : width * (0.65 + Math.random() * 0.25),
+      y: height * (0.15 + Math.random() * 0.25),
+      vx: (fromLeft ? 1 : -1) * (2.5 + Math.random() * 6.5),
+      vy: -(4 + Math.random() * 7),
+      size: 6 + Math.random() * 7,
+      rotation: Math.random() * Math.PI * 2,
+      vRot: (Math.random() - 0.5) * 0.24,
+      color: CONFETTI_COLORS[i % CONFETTI_COLORS.length] ?? '#facc15',
+      opacity: 1,
+    };
+  });
+
+  confettiStopAt = performance.now() + durationMs;
+
+  const step = (now: number) => {
+    ctx.clearRect(0, 0, width, height);
+    const remaining = confettiStopAt - now;
+    const fadeFactor = remaining < 900 ? Math.max(0, remaining / 900) : 1;
+
+    let alive = 0;
+    for (const p of confettiPieces) {
+      p.vy += 0.22; // gravidade
+      p.vx *= 0.99; // arrasto
+      p.x += p.vx;
+      p.y += p.vy;
+      p.rotation += p.vRot;
+      p.opacity = fadeFactor;
+
+      if (p.y < height + 40 && p.opacity > 0.02) {
+        alive += 1;
+        ctx.save();
+        ctx.globalAlpha = p.opacity;
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rotation);
+        ctx.fillStyle = p.color;
+        ctx.fillRect(-p.size / 2, -p.size / 3, p.size, (p.size * 2) / 3);
+        ctx.restore();
+      }
+    }
+
+    if (alive > 0 && now < confettiStopAt + 600) {
+      confettiRafId = window.requestAnimationFrame(step);
+    } else {
+      stopConfetti();
+    }
+  };
+
+  confettiRafId = window.requestAnimationFrame(step);
+}
 
 function setTouch<K extends keyof FlightInput>(key: K, value: FlightInput[K]) {
   touchInput[key] = value;
@@ -270,9 +390,17 @@ function resetTouchInput() {
   delete touchInput.roll;
   delete touchInput.yaw;
   delete touchInput.boost;
+  delete touchInput.brake;
 }
 
 function onKeyShortcut(e: KeyboardEvent) {
+  const target = e.target as HTMLElement | null;
+  if (
+    target &&
+    (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+  ) {
+    return;
+  }
   if (e.code === 'KeyM') {
     toggleMute();
   }
@@ -294,20 +422,32 @@ function triggerEndAudioOnce() {
   if (isCrashOutcome.value) {
     playCrashTone();
   } else if (isPerfectLandingSuccess.value) {
-    playVictoryTone();
+    if (!isMuted.value) {
+      playVictoryTone();
+    }
+    launchVictoryConfetti();
   }
 }
 
 function onFlightCompleted(payload: FlightCompletedPayload) {
   lastEvaluation.value = payload;
+  if (payload.landing) {
+    telemetry.landingGrade = payload.landing.grade;
+    telemetry.crashed = payload.landing.grade === 'CRASH';
+  }
+  telemetry.phase = 'finished';
   summaryOpen.value = true;
   triggerEndAudioOnce();
 }
 
 function handleReset() {
+  stopConfetti();
   summaryOpen.value = false;
   hasPlayedEndAudio.value = false;
   lastEvaluation.value = null;
+  telemetry.crashed = false;
+  telemetry.landingGrade = null;
+  telemetry.phase = 'takeoff';
   resetTouchInput();
   resetToken.value += 1;
 }
@@ -315,7 +455,7 @@ function handleReset() {
 watch(
   () => [telemetry.crashed, telemetry.phase] as const,
   ([crashed, phase]) => {
-    if (crashed) {
+    if (crashed && !lastEvaluation.value) {
       summaryOpen.value = true;
       triggerEndAudioOnce();
       return;
@@ -332,7 +472,19 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  stopConfetti();
   window.removeEventListener('keydown', onKeyShortcut);
   window.removeEventListener('pointerdown', startEngineLoop);
 });
 </script>
+
+<style scoped>
+.victory-confetti-canvas {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100vh;
+  pointer-events: none;
+  z-index: 9999;
+}
+</style>

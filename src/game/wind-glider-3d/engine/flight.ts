@@ -11,42 +11,64 @@ import type {
 const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
 const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 
+const TOUCHDOWN_ALTITUDE_M = 1.0;
+const MAX_LANDING_SPEED_MS = 70 / 3.6; // 70 km/h
+
 function shortestAngleDiff(a: number, b: number): number {
   return Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b)));
+}
+
+function getRunwayLocalCoords(
+  x: number,
+  z: number,
+  runway: RunwaySpec,
+): { localX: number; localZ: number } {
+  const dx = x - runway.x;
+  const dz = z - runway.z;
+  const cosH = Math.cos(runway.heading);
+  const sinH = Math.sin(runway.heading);
+
+  return {
+    localX: dx * cosH - dz * sinH,
+    localZ: dx * sinH + dz * cosH,
+  };
 }
 
 export function evaluateLanding(
   state: FlightState,
   runway: RunwaySpec,
   verticalSpeed: number,
+  touchdownSpeed = state.speed,
 ): LandingEvaluation {
-  const dx = Math.abs(state.position.x - runway.x);
-  const dz = Math.abs(state.position.z - runway.z);
-  const onRunway = dx <= runway.width * 0.55 && dz <= runway.length * 0.55;
+  const { localX, localZ } = getRunwayLocalCoords(state.position.x, state.position.z, runway);
+  const onRunway =
+    Math.abs(localX) <= runway.width * 1.15 && Math.abs(localZ) <= runway.length * 1.05;
+
   const headingError = shortestAngleDiff(state.yaw, runway.heading);
-  const aligned = headingError <= 0.35;
+  const reciprocalError = shortestAngleDiff(state.yaw, runway.heading + Math.PI);
+  const aligned = Math.min(headingError, reciprocalError) <= 0.65;
   const sinkRate = Math.abs(verticalSpeed);
 
-  if (!onRunway || sinkRate > 16 || state.speed > 42) {
+  if (!onRunway || sinkRate > 26 || touchdownSpeed > MAX_LANDING_SPEED_MS + 3) {
     return {
       grade: 'CRASH',
       scoreDelta: -300,
       verticalSpeed,
-      touchdownSpeed: state.speed,
+      touchdownSpeed,
       aligned,
       onRunway,
       summary: !onRunway
         ? 'Toque fora da pista.'
-        : sinkRate > 16
+        : sinkRate > 26
           ? 'Impacto vertical forte demais.'
-          : 'Velocidade de toque excessiva.',
+          : 'Velocidade de toque acima de 70 km/h.',
     };
   }
 
   let points = 500;
   if (!aligned) points -= 150;
-  if (sinkRate > 9) points -= 140;
-  if (dx > runway.width * 0.3) points -= 80;
+  if (sinkRate > 12) points -= 140;
+  if (Math.abs(localX) > runway.width * 0.5) points -= 80;
 
   const grade: LandingEvaluation['grade'] =
     points >= 460 ? 'S' : points >= 360 ? 'A' : points >= 260 ? 'B' : 'C';
@@ -55,17 +77,48 @@ export function evaluateLanding(
     grade,
     scoreDelta: points,
     verticalSpeed,
-    touchdownSpeed: state.speed,
+    touchdownSpeed,
     aligned,
     onRunway,
     summary: `Pouso ${grade} na pista (descida ${sinkRate.toFixed(1)} m/s).`,
   };
 }
 
+export function evaluateLandingAttempt(
+  state: FlightState,
+  runway?: RunwaySpec,
+  ignorePriorCrash = false,
+): LandingEvaluation {
+  if (!runway) {
+    return {
+      grade: 'CRASH',
+      scoreDelta: 0,
+      verticalSpeed: state.velocity.y,
+      touchdownSpeed: state.speed,
+      aligned: false,
+      onRunway: false,
+      summary: 'Pista não definida para avaliação.',
+    };
+  }
+
+  const evalResult = evaluateLanding(state, runway, state.velocity.y, state.speed);
+  if (!ignorePriorCrash && state.crashed && evalResult.grade !== 'CRASH') {
+    return {
+      ...evalResult,
+      grade: 'CRASH',
+      scoreDelta: -300,
+      summary: 'Colisão durante o voo ou pouso.',
+    };
+  }
+
+  return evalResult;
+}
+
 function evaluateTakeoff(state: FlightState, runway: RunwaySpec): TakeoffEvaluation {
   const startZ = runway.z + runway.length * 0.5;
   const traveled = clamp((startZ - state.position.z) / runway.length, 0, 1);
-  const lateralError = Math.abs(state.position.x - runway.x);
+  const { localX } = getRunwayLocalCoords(state.position.x, state.position.z, runway);
+  const lateralError = Math.abs(localX);
   const headingError = shortestAngleDiff(state.yaw, runway.heading);
 
   let points = 250;
@@ -102,18 +155,23 @@ export function stepFlightPhysics(
   const turnSpeed = 2.65;
 
   const rollCmd = Math.abs(input.roll) > 0.05 ? clamp(input.roll, -1, 1) : 0;
-  const pitchCmd = Math.abs(input.pitch) > 0.05 ? clamp(input.pitch, -1, 1) : 0;
+  let pitchCmd = Math.abs(input.pitch) > 0.05 ? clamp(input.pitch, -1, 1) : 0;
   const yawCmd = Math.abs(input.yaw) > 0.05 ? clamp(input.yaw, -1, 1) : 0;
 
-  const wantsBoost = input.boost && state.boostEnergy > 2;
+  if (state.position.y <= TOUCHDOWN_ALTITUDE_M && pitchCmd < 0) {
+    pitchCmd = 0;
+  }
+
+  const wantsBrake = Boolean(input.brake);
+  const wantsBoost = Boolean(input.boost) && state.boostEnergy > 2 && !wantsBrake;
   const boostEnergy = wantsBoost
     ? Math.max(0, state.boostEnergy - 28 * safeDt)
     : Math.min(100, state.boostEnergy + 12 * safeDt);
 
   // Fase 1: corrida de descolagem na pista
   if (state.phase === 'takeoff' && runway) {
-    const targetSpeed = wantsBoost ? 44 : 31;
-    const speed = lerp(state.speed, targetSpeed, safeDt * 2.2);
+    const targetSpeed = wantsBrake ? 0 : wantsBoost ? 44 : 31;
+    const speed = lerp(state.speed, targetSpeed, safeDt * (wantsBrake ? 5.0 : 2.2));
     const pitch = lerp(state.pitch, clamp(pitchCmd, -0.1, 0.35) * 0.45, safeDt * 5);
     const roll = lerp(state.roll, rollCmd * 0.15, safeDt * 6);
     const yaw = lerp(
@@ -151,28 +209,23 @@ export function stepFlightPhysics(
     }
 
     if (passedEnd && speed < runway.rotationSpeed) {
-      const abortedEval: TakeoffEvaluation = {
-        rating: 'Abortada',
-        scoreDelta: -200,
-        liftoffSpeed: speed,
-        liftoffDistanceRatio: 1,
-        summary: 'Fim da pista sem velocidade de rotação.',
-      };
+      // Colisão direta sem avaliação de descolagem
       return {
         ...state,
-        position: { x: nextX, y: 1.2, z: nextZ },
+        position: { x: nextX, y: TOUCHDOWN_ALTITUDE_M, z: nextZ },
         velocity: { x: 0, y: 0, z: 0 },
         speed: 0,
         boostEnergy,
         crashed: true,
-        takeoffEval: abortedEval,
-        score: state.score + abortedEval.scoreDelta,
+        crashReason: 'takeoff',
+        takeoffEval: null,
+        landingEval: null,
       };
     }
 
     return {
       ...state,
-      position: { x: nextX, y: 1.2, z: nextZ },
+      position: { x: nextX, y: TOUCHDOWN_ALTITUDE_M, z: nextZ },
       velocity: { x: vx, y: 0, z: vz },
       pitch,
       roll,
@@ -182,23 +235,33 @@ export function stepFlightPhysics(
     };
   }
 
-  // Roll lógico: -1 = esquerda, +1 = direita
-  const targetRoll = rollCmd * 0.95;
-  const targetPitch = pitchCmd * 0.65;
+  const targetRoll = wantsBrake && state.position.y <= 3.0 ? 0 : rollCmd * 0.95;
+  const targetPitch = wantsBrake && state.position.y <= 3.0 ? 0 : pitchCmd * 0.65;
 
   const roll = lerp(state.roll, targetRoll, safeDt * (rollCmd !== 0 ? 9.5 : 4.5));
   const pitch = lerp(state.pitch, targetPitch, safeDt * (pitchCmd !== 0 ? 7 : 5.5));
 
-  // Curva coordenada no mesmo sentido do rollCmd
   const bankTurn = roll * 1.45;
-  const yaw = state.yaw + (yawCmd * turnSpeed + bankTurn) * safeDt;
+  const yawRate = wantsBrake && state.position.y <= 3.0 ? 0.2 : 1;
+  const yaw = state.yaw + (yawCmd * turnSpeed + bankTurn) * yawRate * safeDt;
 
-  const baseSpeed = state.phase === 'landing' ? (wantsBoost ? 34 : 21) : wantsBoost ? 46 : 28;
-  const speed = lerp(state.speed, baseSpeed, safeDt * 3.5);
+  let speed: number;
+  if (state.phase === 'landing') {
+    if (wantsBrake) {
+      const decel = state.position.y <= 3.0 ? 26 : 14;
+      speed = Math.max(0, state.speed - decel * safeDt);
+    } else {
+      speed = lerp(state.speed, wantsBoost ? 32 : 19, safeDt * 3.0);
+    }
+  } else {
+    const baseSpeed = wantsBrake ? 12 : wantsBoost ? 46 : 28;
+    speed = lerp(state.speed, baseSpeed, safeDt * (wantsBrake ? 5.0 : 3.5));
+  }
 
   const cosPitch = Math.cos(pitch);
   const forwardX = Math.sin(yaw) * cosPitch;
-  const forwardY = Math.sin(pitch);
+  const forwardY =
+    wantsBrake && state.position.y <= 3.0 ? Math.min(0, Math.sin(pitch)) : Math.sin(pitch);
   const forwardZ = -Math.cos(yaw) * cosPitch;
 
   let windX = 0;
@@ -206,23 +269,24 @@ export function stepFlightPhysics(
   let windZ = 0;
   let inThermal = false;
 
-  for (const t of thermals) {
-    const dx = state.position.x - t.position.x;
-    const dz = state.position.z - t.position.z;
-    const horizDist = Math.hypot(dx, dz);
-    const withinY = Math.abs(state.position.y - t.position.y) <= t.height * 0.5;
+  if (!wantsBrake) {
+    for (const t of thermals) {
+      const dx = state.position.x - t.position.x;
+      const dz = state.position.z - t.position.z;
+      const horizDist = Math.hypot(dx, dz);
+      const withinY = Math.abs(state.position.y - t.position.y) <= t.height * 0.5;
 
-    if (horizDist <= t.radius && withinY) {
-      inThermal = true;
-      const strength = 1 - horizDist / t.radius;
-      windY += t.liftForce * strength;
-      windX += t.windDir.x * strength;
-      windZ += t.windDir.z * strength;
+      if (horizDist <= t.radius && withinY) {
+        inThermal = true;
+        const strength = 1 - horizDist / t.radius;
+        windY += t.liftForce * strength;
+        windX += t.windDir.x * strength;
+        windZ += t.windDir.z * strength;
+      }
     }
   }
 
-  // Altitude hold em voo livre quando o comando de pitch está neutro
-  const isAltitudeHold = state.phase === 'airborne' && pitchCmd === 0;
+  const isAltitudeHold = state.phase === 'airborne' && pitchCmd === 0 && !wantsBrake;
   const gravityDrop = isAltitudeHold ? 0 : 2.4;
 
   const vx = forwardX * speed + windX;
@@ -232,21 +296,85 @@ export function stepFlightPhysics(
   const vz = forwardZ * speed + windZ;
 
   const nextY = state.position.y + vy * safeDt;
-  const touchedGround = nextY <= 1.2;
+  const touchedGround = nextY <= TOUCHDOWN_ALTITUDE_M + 0.15;
 
   const position = {
     x: state.position.x + vx * safeDt,
-    y: Math.max(1.2, nextY),
+    y: Math.max(TOUCHDOWN_ALTITUDE_M, nextY),
     z: state.position.z + vz * safeDt,
   };
 
-  if (touchedGround && state.phase === 'landing' && runway) {
-    const landingEval = evaluateLanding(
-      { ...state, position, velocity: { x: vx, y: vy, z: vz }, yaw, speed },
-      runway,
-      vy,
+  if (touchedGround && runway) {
+    const { localX, localZ } = getRunwayLocalCoords(position.x, position.z, runway);
+    const overRunway =
+      Math.abs(localX) <= runway.width * 1.15 && Math.abs(localZ) <= runway.length * 1.05;
+
+    const headingError = Math.min(
+      shortestAngleDiff(yaw, runway.heading),
+      shortestAngleDiff(yaw, runway.heading + Math.PI),
     );
-    const crashed = landingEval.grade === 'CRASH';
+    const aligned = headingError <= 0.65 && Math.abs(roll) <= 0.55;
+    const withinSpeedLimit = state.speed <= MAX_LANDING_SPEED_MS + 3;
+
+    if (overRunway && aligned && withinSpeedLimit) {
+      const brakingRate = wantsBrake ? 6.5 : 1.6;
+      const targetRolloutSpeed = wantsBrake ? 0 : Math.min(state.speed, 8);
+      const nextSpeed = Math.max(0, lerp(state.speed, targetRolloutSpeed, safeDt * brakingRate));
+
+      const dirX = Math.sin(yaw);
+      const dirZ = -Math.cos(yaw);
+      const rolloutPos = {
+        x: state.position.x + dirX * nextSpeed * safeDt,
+        y: TOUCHDOWN_ALTITUDE_M,
+        z: state.position.z + dirZ * nextSpeed * safeDt,
+      };
+
+      if (nextSpeed > 0.6) {
+        return {
+          ...state,
+          phase: 'landing',
+          position: rolloutPos,
+          velocity: { x: dirX * nextSpeed, y: 0, z: dirZ * nextSpeed },
+          pitch: 0,
+          roll: lerp(state.roll, 0, safeDt * 6),
+          yaw,
+          speed: nextSpeed,
+          boostEnergy,
+          inThermal: false,
+          crashed: false,
+          crashReason: null,
+        };
+      }
+
+      const evalState: FlightState = {
+        ...state,
+        position: rolloutPos,
+        velocity: { x: 0, y: 0, z: 0 },
+        yaw,
+        speed: 0,
+      };
+      const landingEval = evaluateLanding(evalState, runway, vy, state.speed);
+      const crashed = landingEval.grade === 'CRASH';
+
+      return {
+        ...state,
+        position: rolloutPos,
+        velocity: { x: 0, y: 0, z: 0 },
+        pitch: 0,
+        roll: 0,
+        yaw,
+        speed: 0,
+        boostEnergy,
+        inThermal: false,
+        crashed,
+        crashReason: crashed ? 'runway' : null,
+        phase: crashed ? state.phase : 'finished',
+        landingEval: crashed ? null : landingEval,
+        score: crashed ? state.score : state.score + landingEval.scoreDelta,
+      };
+    }
+
+    // Colisão direta fora da pista / desalinhada (sem avaliação)
     return {
       ...state,
       position,
@@ -256,15 +384,12 @@ export function stepFlightPhysics(
       yaw,
       speed: 0,
       boostEnergy,
-      inThermal,
-      crashed,
-      phase: crashed ? state.phase : 'finished',
-      landingEval,
-      score: state.score + landingEval.scoreDelta,
+      inThermal: false,
+      crashed: true,
+      crashReason: 'runway',
+      landingEval: null,
     };
   }
-
-  const crashed = touchedGround;
 
   return {
     ...state,
@@ -276,7 +401,8 @@ export function stepFlightPhysics(
     speed,
     boostEnergy: inThermal ? Math.min(100, boostEnergy + 18 * safeDt) : boostEnergy,
     inThermal,
-    crashed,
+    crashed: false,
+    crashReason: null,
   };
 }
 

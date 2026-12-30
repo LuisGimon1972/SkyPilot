@@ -18,28 +18,42 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import * as THREE from 'three';
 import {
+  ARRIVAL_RUNWAY_BOUNDS,
   ARRIVAL_RUNWAY_SPEC,
+  ARRIVAL_TOUCHDOWN_TOLERANCE,
   INITIAL_FLIGHT_STATE,
   INITIAL_RINGS,
   INITIAL_THERMALS,
   RUNWAY_BOUNDS,
   RUNWAY_SPEC,
 } from '../config/flight.config';
-import { checkRingPass, stepFlightPhysics } from '../engine/flight';
+import { checkRingPass, evaluateLandingAttempt, stepFlightPhysics } from '../engine/flight';
 import type {
   FlightEvaluation,
   FlightInput,
   FlightRing,
   FlightState,
   FlightTelemetry,
+  LandingEvaluation,
   RunwaySpec,
 } from '../types/flight.types';
 import { createAircraftRig, type AircraftRig } from './aircraftMesh';
 
+type CrashReason = 'mountain' | 'runway' | 'takeoff';
+
 type FlightCompletedPayload = FlightEvaluation & {
   outcome?: string;
   isPerfectLanding?: boolean;
+  crashReason?: CrashReason;
 };
+
+const TOUCHDOWN_ALTITUDE_M = 1.0;
+const MAX_GOOD_LANDING_SPEED_KMH = ARRIVAL_TOUCHDOWN_TOLERANCE.maxTouchdownSpeedKmh;
+const MAX_GOOD_LANDING_SPEED_MS = MAX_GOOD_LANDING_SPEED_KMH / 3.6;
+
+const MOUNTAIN_INNER_RADIUS = 520;
+const MOUNTAIN_OUTER_RADIUS = 920;
+const MOUNTAIN_COLLISION_CLEARANCE_M = 2.2;
 
 const props = withDefaults(
   defineProps<{
@@ -75,11 +89,21 @@ let resizeObserver: ResizeObserver | null = null;
 let isPaused = false;
 let contextLost = false;
 let completionEmitted = false;
+let mountainCrashActive = false;
+let landingApproved = false;
 let gearLockedDown = false;
-let landingGearLocked = false; // trava definitiva apenas na aterrissagem
 let lastTelemetryTime = 0;
 let lastTelemetryPhase: FlightState['phase'] | null = null;
 let lastTelemetryCrashed = false;
+
+// Brake & tire touchdown audio (Web Audio API)
+let audioCtx: AudioContext | null = null;
+let brakeSource: AudioBufferSourceNode | null = null;
+let brakeFilter: BiquadFilterNode | null = null;
+let brakeGain: GainNode | null = null;
+let brakeAudioReady = false;
+let touchdownSoundPlayed = false;
+let prevAltitudeForSound = INITIAL_FLIGHT_STATE.position.y;
 
 const keys = new Set<string>();
 let state: FlightState = structuredClone(INITIAL_FLIGHT_STATE);
@@ -116,10 +140,127 @@ interface LandingGearRig {
   leftStrut: THREE.Group;
   rightStrut: THREE.Group;
   wheels: THREE.Mesh[];
-  deployFactor: number; // 1 = extended, 0 = retracted
+  deployFactor: number;
+}
+
+interface SmokePuff {
+  mesh: THREE.Mesh;
+  age: number;
+  maxAge: number;
+  drift: THREE.Vector3;
 }
 
 let landingGearRef: LandingGearRig | null = null;
+let smokeGroup: THREE.Group | null = null;
+const smokePuffs: SmokePuff[] = [];
+let smokeSpawnTimer = 0;
+
+function createBandpassFilter(ctx: AudioContext, freq: number, q: number): BiquadFilterNode {
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'bandpass';
+  filter.frequency.value = freq;
+  filter.Q.value = q;
+  return filter;
+}
+
+function initBrakeAudio(): void {
+  if (brakeAudioReady || typeof window === 'undefined') return;
+  const AudioContextCtor =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+  if (!AudioContextCtor) return;
+
+  const ctx = new AudioContextCtor();
+  const bufferSize = ctx.sampleRate * 2;
+  const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < bufferSize; i++) {
+    data[i] = Math.random() * 2 - 1;
+  }
+
+  const source = ctx.createBufferSource();
+  source.buffer = buffer;
+  source.loop = true;
+
+  const filter = createBandpassFilter(ctx, 950, 1.4);
+
+  const gain = ctx.createGain();
+  gain.gain.value = 0;
+
+  source.connect(filter);
+  filter.connect(gain);
+  gain.connect(ctx.destination);
+  source.start();
+
+  audioCtx = ctx;
+  brakeSource = source;
+  brakeFilter = filter;
+  brakeGain = gain;
+  brakeAudioReady = true;
+}
+
+function unlockAndResumeBrakeAudio(): void {
+  initBrakeAudio();
+  if (audioCtx?.state === 'suspended') {
+    void audioCtx.resume();
+  }
+}
+
+function muteBrakeAudio(): void {
+  if (brakeGain && audioCtx) {
+    brakeGain.gain.setTargetAtTime(0, audioCtx.currentTime, 0.04);
+  }
+}
+
+function playTireTouchdownSound(speedMs: number): void {
+  if (!audioCtx || audioCtx.state !== 'running') return;
+  const now = audioCtx.currentTime;
+  const intensity = Math.min(1, Math.max(0.25, speedMs / MAX_GOOD_LANDING_SPEED_MS));
+
+  const osc = audioCtx.createOscillator();
+  const oscGain = audioCtx.createGain();
+  osc.type = 'triangle';
+  osc.frequency.setValueAtTime(135, now);
+  osc.frequency.exponentialRampToValueAtTime(42, now + 0.16);
+  oscGain.gain.setValueAtTime(0.22 * intensity, now);
+  oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+  osc.connect(oscGain);
+  oscGain.connect(audioCtx.destination);
+  osc.start(now);
+  osc.stop(now + 0.19);
+
+  const bufferSize = Math.floor(audioCtx.sampleRate * 0.14);
+  const noiseBuffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+  const data = noiseBuffer.getChannelData(0);
+  for (let i = 0; i < bufferSize; i++) {
+    data[i] = (Math.random() * 2 - 1) * (1 - i / bufferSize);
+  }
+  const noise = audioCtx.createBufferSource();
+  noise.buffer = noiseBuffer;
+
+  const filter = createBandpassFilter(audioCtx, 1400, 2.2);
+  const nGain = audioCtx.createGain();
+  nGain.gain.setValueAtTime(0.14 * intensity, now);
+  nGain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+
+  noise.connect(filter);
+  filter.connect(nGain);
+  nGain.connect(audioCtx.destination);
+  noise.start(now);
+}
+
+function disposeBrakeAudio(): void {
+  brakeSource?.stop();
+  brakeSource?.disconnect();
+  brakeFilter?.disconnect();
+  brakeGain?.disconnect();
+  void audioCtx?.close();
+  audioCtx = null;
+  brakeSource = null;
+  brakeFilter = null;
+  brakeGain = null;
+  brakeAudioReady = false;
+}
 
 function normalizeAngle(angle: number): number {
   let a = (angle + Math.PI) % (Math.PI * 2);
@@ -127,29 +268,79 @@ function normalizeAngle(angle: number): number {
   return a - Math.PI;
 }
 
+function getRunwayLocalCoords(
+  currentState: FlightState,
+  spec: RunwaySpec,
+): { localX: number; localZ: number } {
+  const dx = currentState.position.x - spec.x;
+  const dz = currentState.position.z - spec.z;
+  const cosH = Math.cos(spec.heading);
+  const sinH = Math.sin(spec.heading);
+
+  return {
+    localX: dx * cosH - dz * sinH,
+    localZ: dx * sinH + dz * cosH,
+  };
+}
+
 function isAlignedWithRunway(currentState: FlightState, spec: RunwaySpec): boolean {
   const directError = Math.abs(normalizeAngle(currentState.yaw - spec.heading));
   const reciprocalError = Math.abs(normalizeAngle(currentState.yaw - (spec.heading + Math.PI)));
   const headingError = Math.min(directError, reciprocalError);
 
-  const maxHeadingErrorRad = THREE.MathUtils.degToRad(15);
-  const maxRollRad = THREE.MathUtils.degToRad(12);
-  return headingError <= maxHeadingErrorRad && Math.abs(currentState.roll) <= maxRollRad;
+  return (
+    headingError <= ARRIVAL_TOUCHDOWN_TOLERANCE.maxHeadingErrorRad &&
+    Math.abs(currentState.roll) <= ARRIVAL_TOUCHDOWN_TOLERANCE.maxRollErrorRad
+  );
 }
 
 function isWithinRunwayBounds(currentState: FlightState, spec: RunwaySpec): boolean {
-  const dx = currentState.position.x - spec.x;
-  const dz = currentState.position.z - spec.z;
-
-  // Matches replica rotation.y = -spec.heading
-  const cosH = Math.cos(spec.heading);
-  const sinH = Math.sin(spec.heading);
-  const localX = dx * cosH - dz * sinH;
-  const localZ = dx * sinH + dz * cosH;
-
-  const halfWidth = spec.width * 0.5;
+  const { localX, localZ } = getRunwayLocalCoords(currentState, spec);
+  const halfWidth = spec.width * 0.5 * ARRIVAL_TOUCHDOWN_TOLERANCE.lateralMultiplier;
   const halfLength = spec.length * 0.5;
-  return Math.abs(localX) <= halfWidth && Math.abs(localZ) <= halfLength;
+  const minZ = -(halfLength + ARRIVAL_TOUCHDOWN_TOLERANCE.extraRunoutM);
+  const maxZ = halfLength + ARRIVAL_TOUCHDOWN_TOLERANCE.extraApproachM;
+
+  return Math.abs(localX) <= halfWidth && localZ >= minZ && localZ <= maxZ;
+}
+
+function isWithinArrivalCorridor(currentState: FlightState): boolean {
+  const withinX = Math.abs(currentState.position.x) <= ARRIVAL_RUNWAY_BOUNDS.safeHalfWidth;
+  const withinZ =
+    currentState.position.z <= ARRIVAL_RUNWAY_BOUNDS.safeApproachZ &&
+    currentState.position.z >= ARRIVAL_RUNWAY_BOUNDS.safeFarEndZ;
+  return withinX && withinZ;
+}
+
+function sampleMountainHeightAtWorld(
+  worldX: number,
+  worldZ: number,
+  mountainOffsetX: number,
+  mountainOffsetZ: number,
+): number {
+  const localX = worldX - mountainOffsetX;
+  const localZ = worldZ - mountainOffsetZ;
+  const dist = Math.hypot(localX, localZ);
+
+  if (dist < MOUNTAIN_INNER_RADIUS || dist > MOUNTAIN_OUTER_RADIUS) {
+    return -Infinity;
+  }
+
+  const t = THREE.MathUtils.clamp(
+    (dist - MOUNTAIN_INNER_RADIUS) / (MOUNTAIN_OUTER_RADIUS - MOUNTAIN_INNER_RADIUS),
+    0,
+    1,
+  );
+
+  const ridge =
+    Math.sin(localX * 0.012) * Math.cos(localZ * 0.011) * 48 +
+    Math.sin((localX + localZ) * 0.025) * 20 +
+    Math.cos(Math.atan2(localZ, localX) * 9) * 24;
+
+  const runwayClearance = Math.abs(localX) < 110 && localZ > -120 ? 0.25 : 1;
+  const height = Math.max(0, (Math.sin(t * Math.PI) * 115 + ridge * t) * runwayClearance);
+
+  return height - 2;
 }
 
 function createWheelMesh(
@@ -193,7 +384,6 @@ function createLandingGearRig(): LandingGearRig {
 
   const wheels: THREE.Mesh[] = [];
 
-  // Nose gear
   const noseStrut = new THREE.Group();
   noseStrut.position.set(0, -0.35, -1.65);
   const noseLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 1.15, 8), strutMat);
@@ -204,7 +394,6 @@ function createLandingGearRig(): LandingGearRig {
   wheels.push(noseWheel);
   root.add(noseStrut);
 
-  // Left main gear
   const leftStrut = new THREE.Group();
   leftStrut.position.set(-1.85, -0.25, 0.35);
   const leftLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.095, 1.25, 8), strutMat);
@@ -219,7 +408,6 @@ function createLandingGearRig(): LandingGearRig {
   wheels.push(leftWheel);
   root.add(leftStrut);
 
-  // Right main gear
   const rightStrut = new THREE.Group();
   rightStrut.position.set(1.85, -0.25, 0.35);
   const rightLeg = new THREE.Mesh(new THREE.CylinderGeometry(0.095, 0.095, 1.25, 8), strutMat);
@@ -396,6 +584,15 @@ function applyRingVisuals(): void {
   });
 }
 
+function clearSmoke(): void {
+  smokeSpawnTimer = 0;
+  for (const puff of smokePuffs) {
+    puff.age = 0;
+    puff.mesh.visible = false;
+    (puff.mesh.material as THREE.MeshBasicMaterial).opacity = 0;
+  }
+}
+
 function resetFlight(): void {
   state = structuredClone(INITIAL_FLIGHT_STATE);
   rings = structuredClone(INITIAL_RINGS);
@@ -403,11 +600,16 @@ function resetFlight(): void {
   dragInput.pitch = 0;
   dragInput.roll = 0;
   completionEmitted = false;
+  mountainCrashActive = false;
+  landingApproved = false;
   gearLockedDown = false;
-  landingGearLocked = false;
+  touchdownSoundPlayed = false;
+  prevAltitudeForSound = INITIAL_FLIGHT_STATE.position.y;
   if (landingGearRef) {
     landingGearRef.deployFactor = 1;
   }
+  clearSmoke();
+  muteBrakeAudio();
   lastTelemetryTime = 0;
   lastTelemetryPhase = null;
   lastTelemetryCrashed = false;
@@ -420,9 +622,20 @@ watch(
 );
 
 function onKeyDown(e: KeyboardEvent) {
-  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
+  if (
+    [
+      'ArrowUp',
+      'ArrowDown',
+      'ArrowLeft',
+      'ArrowRight',
+      'Space',
+      'ControlLeft',
+      'ControlRight',
+    ].includes(e.code)
+  ) {
     e.preventDefault();
   }
+  unlockAndResumeBrakeAudio();
   keys.add(e.code);
 }
 
@@ -432,6 +645,7 @@ function onKeyUp(e: KeyboardEvent) {
 
 function onWindowBlur() {
   keys.clear();
+  muteBrakeAudio();
   onPointerUp();
 }
 
@@ -439,6 +653,7 @@ function onVisibilityChange() {
   isPaused = document.hidden;
   if (isPaused) {
     keys.clear();
+    muteBrakeAudio();
     onPointerUp();
   }
 }
@@ -450,6 +665,7 @@ function clampAxis(v: number): number {
 function onPointerDown(e: PointerEvent) {
   if (!props.enableDragControl) return;
   if (e.target !== renderer?.domElement) return;
+  unlockAndResumeBrakeAudio();
   isDragging = true;
   dragStartX = e.clientX;
   dragStartY = e.clientY;
@@ -480,28 +696,41 @@ function readInput(): FlightInput {
   const rawPitch =
     (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) -
     (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0);
-  const keyPitch = props.invertPitch ? -rawPitch : rawPitch;
+  let keyPitch = props.invertPitch ? -rawPitch : rawPitch;
 
-  // Left = -1, Right = +1
+  const atMinAltitude = state.position.y <= TOUCHDOWN_ALTITUDE_M;
+  if (atMinAltitude && keyPitch < 0) {
+    keyPitch = 0;
+  }
+
   const keyRoll =
     (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) -
     (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0);
   const keyYaw = (keys.has('KeyE') ? 1 : 0) - (keys.has('KeyQ') ? 1 : 0);
   const keyBoost = keys.has('ShiftLeft') || keys.has('Space');
+  const keyBrake =
+    keys.has('KeyB') || keys.has('KeyC') || keys.has('ControlLeft') || keys.has('ControlRight');
 
   const touchPitch = props.touchInput?.pitch ?? 0;
   const touchRoll = props.touchInput?.roll ?? 0;
   const touchYaw = props.touchInput?.yaw ?? 0;
   const touchBoost = Boolean(props.touchInput?.boost);
+  const touchBrake = Boolean(props.touchInput?.brake);
 
   const combinedRoll = clampAxis(keyRoll + touchRoll + dragInput.roll);
   const dragAssistYaw = isDragging ? dragInput.roll * 0.35 : 0;
 
+  let combinedPitch = clampAxis(keyPitch + touchPitch + dragInput.pitch);
+  if (atMinAltitude && combinedPitch < 0) {
+    combinedPitch = 0;
+  }
+
   return {
-    pitch: clampAxis(keyPitch + touchPitch + dragInput.pitch),
+    pitch: combinedPitch,
     roll: combinedRoll,
     yaw: clampAxis(keyYaw + touchYaw + dragAssistYaw),
     boost: keyBoost || touchBoost,
+    brake: keyBrake || touchBrake,
   };
 }
 
@@ -518,6 +747,7 @@ function updateRendererSize(el: HTMLElement): void {
 function onContextLost(e: Event) {
   e.preventDefault();
   contextLost = true;
+  muteBrakeAudio();
 }
 
 function onContextRestored() {
@@ -536,6 +766,8 @@ function emitTelemetryNow(now: number, force = false): void {
   lastTelemetryPhase = state.phase;
   lastTelemetryCrashed = state.crashed;
 
+  const braking = state.phase === 'landing' && state.position.y <= 2.5 && state.speed > 0.8;
+
   emit('telemetry', {
     speed: Math.round(state.speed * 3.6),
     altitude: Math.round(state.position.y),
@@ -548,6 +780,7 @@ function emitTelemetryNow(now: number, force = false): void {
     phase: state.phase,
     takeoffRating: state.takeoffEval?.rating ?? null,
     landingGrade: state.landingEval?.grade ?? null,
+    braking,
   });
 }
 
@@ -771,7 +1004,6 @@ onMounted(() => {
     renderer.domElement.addEventListener('webglcontextlost', onContextLost, false);
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored, false);
 
-    // Daylight lighting
     const hemi = new THREE.HemisphereLight(0xe0f2fe, 0x1e6091, 1.45);
     scene.add(hemi);
 
@@ -779,7 +1011,6 @@ onMounted(() => {
     sunLight.position.set(220, 240, -340);
     scene.add(sunLight);
 
-    // Sun with soft halo
     const sunGroup = new THREE.Group();
     const sunMesh = new THREE.Mesh(
       new THREE.SphereGeometry(32, 24, 24),
@@ -799,7 +1030,6 @@ onMounted(() => {
     sunGroup.position.set(240, 210, -560);
     scene.add(sunGroup);
 
-    // Daylight sea around the airfield
     const seaGeo = new THREE.PlaneGeometry(2200, 2200);
     const seaMat = new THREE.MeshStandardMaterial({
       color: 0x0e7490,
@@ -811,9 +1041,8 @@ onMounted(() => {
     sea.renderOrder = 0;
     scene.add(sea);
 
-    // Horizon mountain ring
     const mountains = new THREE.Mesh(
-      createMountainRingGeometry(520, 920, 72, 4),
+      createMountainRingGeometry(MOUNTAIN_INNER_RADIUS, MOUNTAIN_OUTER_RADIUS, 72, 4),
       new THREE.MeshStandardMaterial({
         vertexColors: true,
         roughness: 0.9,
@@ -823,7 +1052,6 @@ onMounted(() => {
     );
     scene.add(mountains);
 
-    // Departure runway + separate arrival runway replica across the sea
     const airfieldGroup = buildAirfieldGroup();
     const beaconGroup = airfieldGroup.getObjectByName('beaconGroup') as THREE.Group | undefined;
     scene.add(airfieldGroup);
@@ -835,7 +1063,6 @@ onMounted(() => {
     );
     scene.add(arrivalRunwayGroup);
 
-    // High/distant decorative clouds outside the flight and takeoff corridor
     const clouds: CloudItem[] = [];
     const cloudPuffGeo = new THREE.IcosahedronGeometry(1, 1);
     const cloudMat = new THREE.MeshStandardMaterial({
@@ -879,7 +1106,6 @@ onMounted(() => {
       });
     }
 
-    // Circling bird flocks
     const birds: BirdItem[] = [];
     const wingGeo = new THREE.BoxGeometry(2.6, 0.16, 0.85);
     const birdMat = new THREE.MeshBasicMaterial({ color: 0x0f172a });
@@ -912,14 +1138,39 @@ onMounted(() => {
       }
     }
 
-    // Aircraft + retractable landing gear with wheels
     aircraft = createAircraftRig();
     const landingGear = createLandingGearRig();
     landingGearRef = landingGear;
     aircraft.root.add(landingGear.root);
     scene.add(aircraft.root);
 
-    // Subtle thermal updrafts (low opacity to keep runway and rings clear)
+    smokeGroup = new THREE.Group();
+    smokeGroup.name = 'crashSmokeGroup';
+    scene.add(smokeGroup);
+
+    const smokeGeo = new THREE.IcosahedronGeometry(1, 1);
+    for (let i = 0; i < 28; i++) {
+      const mat = new THREE.MeshBasicMaterial({
+        color: i % 2 === 0 ? 0x334155 : 0x64748b,
+        transparent: true,
+        opacity: 0,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(smokeGeo, mat);
+      mesh.visible = false;
+      smokeGroup.add(mesh);
+      smokePuffs.push({
+        mesh,
+        age: 0,
+        maxAge: 1.7 + (i % 5) * 0.25,
+        drift: new THREE.Vector3(
+          (Math.random() - 0.5) * 3.8,
+          2.4 + Math.random() * 2.8,
+          (Math.random() - 0.5) * 3.8,
+        ),
+      });
+    }
+
     const tGeo = new THREE.CylinderGeometry(1, 1, 1, 16, 1, true);
     const tMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
@@ -957,7 +1208,6 @@ onMounted(() => {
       }
     });
 
-    // Route rings
     const ringGeo = new THREE.TorusGeometry(10.5, 0.55, 12, 32);
     for (const ring of rings) {
       const ringMat = new THREE.MeshStandardMaterial({
@@ -971,7 +1221,6 @@ onMounted(() => {
       ringMeshes.push(mesh);
     }
 
-    // Airflow particles around the aircraft
     const airCount = 140;
     const airPositions = new Float32Array(airCount * 3);
     for (let i = 0; i < airCount; i++) {
@@ -1016,85 +1265,255 @@ onMounted(() => {
 
       if (!isPaused && !contextLost && renderer && scene && camera && aircraft) {
         const input = readInput();
-        const activeRunway = state.phase === 'landing' ? ARRIVAL_RUNWAY_SPEC : RUNWAY_SPEC;
-        state = stepFlightPhysics(state, input, INITIAL_THERMALS, dt, activeRunway);
 
-        const ringCheck = checkRingPass(state, rings);
-        state = ringCheck.nextState;
-        if (ringCheck.passedRing) {
-          applyRingVisuals();
-          emit('ringCleared', {
-            ringsCleared: state.ringsCleared,
-            score: state.score,
-          });
-          emitTelemetryNow(now, true);
+        const isBrakingWithMotion =
+          Boolean(input.brake) &&
+          !state.crashed &&
+          !mountainCrashActive &&
+          !landingApproved &&
+          state.speed > 0.8;
+        if (brakeGain && brakeFilter && audioCtx) {
+          const nowAudio = audioCtx.currentTime;
+          const speedNorm = Math.min(1, state.speed / 35);
+          const groundFactor = state.position.y <= 2.5 ? 1 : 0.35;
+          const targetGain = isBrakingWithMotion ? (0.04 + speedNorm * 0.14) * groundFactor : 0;
+          const targetFreq = 520 + speedNorm * 780;
+
+          brakeGain.gain.setTargetAtTime(targetGain, nowAudio, 0.06);
+          brakeFilter.frequency.setTargetAtTime(targetFreq, nowAudio, 0.08);
         }
 
-        const isLandingPhase = state.phase === 'landing' || state.phase === 'finished';
+        const activeRunway =
+          state.phase === 'landing' || isWithinArrivalCorridor(state)
+            ? ARRIVAL_RUNWAY_SPEC
+            : RUNWAY_SPEC;
+        state = stepFlightPhysics(state, input, INITIAL_THERMALS, dt, activeRunway);
+
+        if (
+          Boolean(input.brake) &&
+          !state.crashed &&
+          !mountainCrashActive &&
+          !landingApproved &&
+          state.speed > 0
+        ) {
+          const onGround = state.position.y <= 2.5;
+          const brakeDecel = onGround ? 28 : 12;
+          state = {
+            ...state,
+            speed: Math.max(0, state.speed - brakeDecel * dt),
+          };
+        }
+
+        // Checagem direta de contato com a montanha (sem avaliação de pouso)
+        const mountainOffsetX = state.position.x * 0.25;
+        const mountainOffsetZ = state.position.z * 0.25;
+        const mountainHeight = sampleMountainHeightAtWorld(
+          state.position.x,
+          state.position.z,
+          mountainOffsetX,
+          mountainOffsetZ,
+        );
+        const hitMountain =
+          mountainHeight > -Infinity &&
+          state.position.y <= mountainHeight + MOUNTAIN_COLLISION_CLEARANCE_M;
+
+        if (hitMountain) {
+          mountainCrashActive = true;
+          landingApproved = false;
+          gearLockedDown = true;
+          state = {
+            ...state,
+            speed: 0,
+            velocity: { x: 0, y: 0, z: 0 },
+            crashed: true,
+            landingEval: null,
+          };
+        }
+
+        if (
+          !mountainCrashActive &&
+          (state.phase === 'landing' || state.phase === 'finished' || landingApproved)
+        ) {
+          state = {
+            ...state,
+            position: {
+              ...state.position,
+              y: Math.max(TOUCHDOWN_ALTITUDE_M, state.position.y),
+            },
+          };
+        }
+
+        const crossedTouchdownAlt =
+          prevAltitudeForSound > TOUCHDOWN_ALTITUDE_M && state.position.y <= TOUCHDOWN_ALTITUDE_M;
+        if (
+          crossedTouchdownAlt &&
+          !touchdownSoundPlayed &&
+          !state.crashed &&
+          !mountainCrashActive
+        ) {
+          touchdownSoundPlayed = true;
+          unlockAndResumeBrakeAudio();
+          playTireTouchdownSound(state.speed);
+        }
+        prevAltitudeForSound = state.position.y;
+
+        if (!mountainCrashActive) {
+          const ringCheck = checkRingPass(state, rings);
+          state = ringCheck.nextState;
+          if (ringCheck.passedRing) {
+            applyRingVisuals();
+            emit('ringCleared', {
+              ringsCleared: state.ringsCleared,
+              score: state.score,
+            });
+            emitTelemetryNow(now, true);
+          }
+        }
+
+        const isLandingPhase =
+          !mountainCrashActive && (state.phase === 'landing' || state.phase === 'finished');
         const hasSafeLandingGrade =
-          state.landingEval !== null && state.landingEval.grade !== 'CRASH';
-        const nearRunwaySurface = state.position.y <= 6.5 && isLandingPhase;
+          !mountainCrashActive && state.landingEval !== null && state.landingEval.grade !== 'CRASH';
+        const nearRunwaySurface = !mountainCrashActive && state.position.y <= 6.5 && isLandingPhase;
 
         if (isLandingPhase || hasSafeLandingGrade || nearRunwaySurface || state.crashed) {
-          landingGearLocked = true;
           gearLockedDown = true;
         }
 
-        if (landingGearLocked || gearLockedDown) {
-          landingGear.deployFactor = 1;
-        } else if (state.phase === 'takeoff') {
+        if (gearLockedDown || state.phase === 'takeoff') {
           landingGear.deployFactor = 1;
         } else {
-          // Voo livre: recolhe acima de 14, baixa se aproximar do solo
           const targetDeploy = state.position.y <= 14 ? 1 : 0;
           landingGear.deployFactor +=
             (targetDeploy - landingGear.deployFactor) * Math.min(1, dt * 6);
         }
-        const f = landingGearLocked || gearLockedDown ? 1 : landingGear.deployFactor;
+        const f = gearLockedDown ? 1 : landingGear.deployFactor;
 
+        const atTouchdownAltitude = state.position.y <= TOUCHDOWN_ALTITUDE_M + 0.35;
+        const speedSafe = state.speed <= MAX_GOOD_LANDING_SPEED_MS + 2;
         const gearDeployedForLanding = f >= 0.85;
         const alignedWithRunway = isAlignedWithRunway(state, ARRIVAL_RUNWAY_SPEC);
-        const withinRunwayBounds = isWithinRunwayBounds(state, ARRIVAL_RUNWAY_SPEC);
+        const withinArrivalBounds = isWithinRunwayBounds(state, ARRIVAL_RUNWAY_SPEC);
 
-        const isValidLanding = gearDeployedForLanding && hasSafeLandingGrade && alignedWithRunway;
-        const isPerfectLanding = isValidLanding && withinRunwayBounds;
+        // Resgate de colisão falsa apenas fora de contato com montanha
+        const isFalseCrashOnArrival =
+          !mountainCrashActive &&
+          state.crashed &&
+          !landingApproved &&
+          atTouchdownAltitude &&
+          gearDeployedForLanding &&
+          alignedWithRunway &&
+          withinArrivalBounds &&
+          speedSafe;
+
+        const isValidLanding =
+          !mountainCrashActive &&
+          !landingApproved &&
+          (isFalseCrashOnArrival ||
+            (state.phase === 'landing' &&
+              atTouchdownAltitude &&
+              gearDeployedForLanding &&
+              alignedWithRunway &&
+              withinArrivalBounds &&
+              state.speed <= 1.2));
+
+        const allRingsCleared = rings.length > 0 && state.ringsCleared >= rings.length;
+        const isPerfectLanding =
+          !mountainCrashActive &&
+          allRingsCleared &&
+          (landingApproved || (isValidLanding && isWithinArrivalCorridor(state)));
 
         if (isValidLanding) {
+          const evaluated = evaluateLandingAttempt(state, ARRIVAL_RUNWAY_SPEC, true);
+          const nextGrade: LandingEvaluation['grade'] =
+            evaluated.grade !== 'CRASH' ? evaluated.grade : isPerfectLanding ? 'A' : 'B';
+          const nextDelta = evaluated.grade !== 'CRASH' ? evaluated.scoreDelta : 340;
+
+          const approvedLandingEval: LandingEvaluation = {
+            ...evaluated,
+            grade: nextGrade,
+            scoreDelta: nextDelta,
+            aligned: true,
+            onRunway: true,
+            summary:
+              evaluated.grade !== 'CRASH'
+                ? evaluated.summary
+                : `Pouso ${nextGrade} na pista de chegada sem colisão.`,
+          };
+
           state = {
             ...state,
+            speed: 0,
+            velocity: { x: 0, y: 0, z: 0 },
+            pitch: 0,
+            roll: 0,
+            crashed: false,
+            phase: 'finished',
+            landingEval: approvedLandingEval,
+            score: state.score + nextDelta,
+          };
+          landingApproved = true;
+          gearLockedDown = true;
+          landingGear.deployFactor = 1;
+          clearSmoke();
+          muteBrakeAudio();
+        } else if (landingApproved) {
+          state = {
+            ...state,
+            speed: 0,
+            velocity: { x: 0, y: 0, z: 0 },
+            pitch: 0,
+            roll: 0,
             crashed: false,
             phase: 'finished',
           };
-          landingGearLocked = true;
-          gearLockedDown = true;
-          landingGear.deployFactor = 1;
         }
 
-        if (
-          !completionEmitted &&
-          (state.phase === 'finished' || (state.crashed && state.landingEval))
-        ) {
-          completionEmitted = true;
-          const outcome = state.crashed
-            ? 'Crash landing'
-            : isPerfectLanding
-              ? 'Simulation completed successfully'
-              : 'Flight finished (score recorded)';
+        if (mountainCrashActive) {
+          if (!completionEmitted) {
+            completionEmitted = true;
+            muteBrakeAudio();
+            emit('flightCompleted', {
+              takeoff: state.takeoffEval,
+              landing: null,
+              totalScore: state.score,
+              outcome: 'Mountain crash',
+              isPerfectLanding: false,
+              crashReason: 'mountain',
+            });
+            emitTelemetryNow(now, true);
+          }
+        } else {
+          const crashLandingEval: LandingEvaluation | null = state.crashed
+            ? (state.landingEval ?? evaluateLandingAttempt(state, activeRunway, false))
+            : state.landingEval;
 
-          emit('flightCompleted', {
-            takeoff: state.takeoffEval,
-            landing: state.landingEval,
-            totalScore: state.score,
-            outcome,
-            isPerfectLanding,
-          });
-          emitTelemetryNow(now, true);
+          const hasStoppedForLanding = state.phase === 'finished' && state.landingEval !== null;
+          if (!completionEmitted && (hasStoppedForLanding || state.crashed)) {
+            completionEmitted = true;
+            muteBrakeAudio();
+            const outcome = state.crashed
+              ? 'Crash landing'
+              : isPerfectLanding
+                ? 'Simulation completed successfully'
+                : 'Flight finished — you can do better!';
+
+            emit('flightCompleted', {
+              takeoff: state.takeoffEval,
+              landing: crashLandingEval,
+              totalScore: state.score,
+              outcome,
+              isPerfectLanding,
+              crashReason: state.crashed ? 'runway' : undefined,
+            });
+            emitTelemetryNow(now, true);
+          }
         }
 
         if (beaconGroup) beaconGroup.visible = true;
         if (runwayMesh && runwayMesh.material instanceof THREE.MeshStandardMaterial) {
           const mat = runwayMesh.material;
-          if (state.phase === 'landing') {
+          if (state.phase === 'landing' && !mountainCrashActive) {
             const pulse = 0.2 + (Math.sin(now * 0.01) * 0.5 + 0.5) * 0.28;
             mat.emissive.setRGB(0.04, pulse, pulse * 0.55);
           } else {
@@ -1103,12 +1522,42 @@ onMounted(() => {
         }
 
         const renderY =
-          landingGearLocked || gearLockedDown || state.crashed
-            ? Math.max(state.position.y, 1.85)
-            : state.position.y;
+          gearLockedDown || state.crashed ? Math.max(state.position.y, 1.85) : state.position.y;
         aircraft.root.position.set(state.position.x, renderY, state.position.z);
         euler.set(state.pitch, -state.yaw, -state.roll, 'YXZ');
         aircraft.root.quaternion.setFromEuler(euler);
+
+        if (state.crashed && state.phase !== 'finished' && !landingApproved) {
+          smokeSpawnTimer += dt;
+          if (smokeSpawnTimer >= 0.08) {
+            smokeSpawnTimer = 0;
+            const puff = smokePuffs.find((p) => !p.mesh.visible) ?? smokePuffs[0];
+            if (puff) {
+              puff.age = 0;
+              puff.mesh.visible = true;
+              puff.mesh.position.set(
+                state.position.x + (Math.random() - 0.5) * 1.8,
+                renderY + 0.5,
+                state.position.z + (Math.random() - 0.5) * 1.8,
+              );
+              puff.mesh.scale.setScalar(1.0);
+            }
+          }
+        }
+
+        for (const puff of smokePuffs) {
+          if (!puff.mesh.visible) continue;
+          puff.age += dt;
+          const t = puff.age / puff.maxAge;
+          if (t >= 1) {
+            puff.mesh.visible = false;
+            (puff.mesh.material as THREE.MeshBasicMaterial).opacity = 0;
+            continue;
+          }
+          puff.mesh.position.addScaledVector(puff.drift, dt);
+          puff.mesh.scale.setScalar(1.0 + t * 4.4);
+          (puff.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - t) * 0.65;
+        }
 
         forwardDir.set(0, 0, -1).applyQuaternion(aircraft.root.quaternion).normalize();
         for (const c of clouds) {
@@ -1141,7 +1590,7 @@ onMounted(() => {
           tr.mesh.position.y = tr.baseY + tr.phase * tr.height;
         }
 
-        const displayF = landingGearLocked || gearLockedDown ? 1 : landingGear.deployFactor;
+        const displayF = gearLockedDown ? 1 : landingGear.deployFactor;
         landingGear.noseStrut.rotation.x = -(1 - displayF) * (Math.PI * 0.48);
         landingGear.leftStrut.rotation.z = (1 - displayF) * (Math.PI * 0.45);
         landingGear.rightStrut.rotation.z = -(1 - displayF) * (Math.PI * 0.45);
@@ -1163,7 +1612,8 @@ onMounted(() => {
 
         aircraft.propeller.rotation.z += dt * (28 + state.speed * 0.9);
 
-        const boostActive = input.boost && state.boostEnergy > 2 && !state.crashed;
+        const boostActive =
+          input.boost && state.boostEnergy > 2 && !state.crashed && !mountainCrashActive;
         const flameMat = aircraft.boostFlame.material as THREE.MeshBasicMaterial;
         const targetFlameOpacity = boostActive ? 0.85 : 0;
         flameMat.opacity += (targetFlameOpacity - flameMat.opacity) * Math.min(1, dt * 14);
@@ -1180,7 +1630,7 @@ onMounted(() => {
         rightTrailMat.opacity = leftTrailMat.opacity;
 
         sea.position.set(state.position.x, 0, state.position.z);
-        mountains.position.set(state.position.x * 0.25, 0, state.position.z * 0.25);
+        mountains.position.set(mountainOffsetX, 0, mountainOffsetZ);
 
         sunGroup.position.set(state.position.x + 240, 210, state.position.z - 560);
 
@@ -1235,6 +1685,8 @@ onBeforeUnmount(() => {
     renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
   }
 
+  disposeBrakeAudio();
+
   runwayTexture?.dispose();
   runwayTexture = null;
   terrainTexture?.dispose();
@@ -1243,6 +1695,8 @@ onBeforeUnmount(() => {
   aircraft?.dispose();
   aircraft = null;
   landingGearRef = null;
+  smokeGroup = null;
+  smokePuffs.length = 0;
 
   scene?.traverse((obj) => {
     if (obj instanceof THREE.Mesh || obj instanceof THREE.Points) {

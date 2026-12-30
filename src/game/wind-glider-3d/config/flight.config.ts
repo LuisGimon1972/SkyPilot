@@ -2,6 +2,24 @@ import type { FlightRing, FlightState, RunwaySpec, ThermalZone } from '../types/
 
 export const SKY_PILOT_MUTE_STORAGE_KEY = 'sky_pilot_game_muted_v1';
 
+/** Tolerâncias de pouso e rollout para evitar colisão falsa na cabeceira ou nas bordas */
+export const ARRIVAL_TOUCHDOWN_TOLERANCE = {
+  /** Multiplicador lateral sobre a meia-largura da pista */
+  lateralMultiplier: 1.25,
+  /** Margem extra antes da cabeceira de aproximação (em metros, direção +Z) */
+  extraApproachM: 95,
+  /** Margem extra após o fim da pista (em metros, direção -Z) */
+  extraRunoutM: 45,
+  /** Tolerância máxima de alinhamento de rumo em radianos (~31°) */
+  maxHeadingErrorRad: 0.55,
+  /** Tolerância máxima de inclinação lateral (roll) no toque em radianos (~26°) */
+  maxRollErrorRad: 0.45,
+  /** Velocidade vertical máxima segura (m/s) */
+  maxSinkRateMs: 24,
+  /** Velocidade horizontal máxima segura no toque (km/h) */
+  maxTouchdownSpeedKmh: 72,
+} as const;
+
 /** Pista de saída (alinhada ao eixo Z): decolagem em +Z indo para -Z */
 export const RUNWAY_SPEC: RunwaySpec = {
   x: 0,
@@ -38,6 +56,16 @@ export const ARRIVAL_RUNWAY_BOUNDS = {
   approachThresholdZ: ARRIVAL_RUNWAY_SPEC.z + ARRIVAL_RUNWAY_SPEC.length * 0.5,
   /** Extremidade mais afastada no horizonte */
   farEndZ: ARRIVAL_RUNWAY_SPEC.z - ARRIVAL_RUNWAY_SPEC.length * 0.5,
+  /** Limites estendidos apenas para validação física de pouso/rollout */
+  safeHalfWidth: ARRIVAL_RUNWAY_SPEC.width * 0.5 * ARRIVAL_TOUCHDOWN_TOLERANCE.lateralMultiplier,
+  safeApproachZ:
+    ARRIVAL_RUNWAY_SPEC.z +
+    ARRIVAL_RUNWAY_SPEC.length * 0.5 +
+    ARRIVAL_TOUCHDOWN_TOLERANCE.extraApproachM,
+  safeFarEndZ:
+    ARRIVAL_RUNWAY_SPEC.z -
+    ARRIVAL_RUNWAY_SPEC.length * 0.5 -
+    ARRIVAL_TOUCHDOWN_TOLERANCE.extraRunoutM,
 } as const;
 
 export const INITIAL_FLIGHT_STATE: FlightState = {
