@@ -1,8 +1,8 @@
 {
-  "name": "sky-pilot-game",
+  "name": "sky-pilot-simulator",
   "version": "0.0.1",
-  "description": "Sky Pilot Game",
-  "productName": "Sky Pilot Game",
+  "description": "Sky Pilot Simulator",
+  "productName": "Sky Pilot Simulator",
   "author": "Luis Manuel <luisgimonsgbr@gmail.com>",
   "type": "module",
   "private": true,
