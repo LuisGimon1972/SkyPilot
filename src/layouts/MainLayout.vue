@@ -2,7 +2,7 @@
   <q-layout view="lHh Lpr lFf" class="game-layout">
     <q-header v-if="!isEmbeddedGame" elevated class="bg-primary text-white">
       <q-toolbar>
-        <q-toolbar-title>Sky Pilot Game</q-toolbar-title>
+        <q-toolbar-title>Sky Pilot Simulator</q-toolbar-title>
         <div>Dev. Luis Manuel Gimón</div>
       </q-toolbar>
     </q-header>

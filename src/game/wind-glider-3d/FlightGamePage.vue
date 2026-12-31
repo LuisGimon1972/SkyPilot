@@ -2,7 +2,7 @@
   <q-page class="q-pa-md bg-dark text-white">
     <div class="row items-center justify-between q-mb-md q-gutter-sm">
       <div>
-        <div class="text-h5 text-weight-bold">Sky Pilot Game</div>
+        <div class="text-h5 text-weight-bold">Sky Pilot Simulator</div>
         <div class="text-caption text-grey-4">
           Level {{ levelId }} · Rings: {{ telemetry.ringsCleared }}/{{ telemetry.totalRings }} ·
           Score: {{ telemetry.score }}
