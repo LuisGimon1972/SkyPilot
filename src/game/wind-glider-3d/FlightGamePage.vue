@@ -4,12 +4,21 @@
       <div>
         <div class="text-h5 text-weight-bold">Sky Pilot Game</div>
         <div class="text-caption text-grey-4">
-          Rings: {{ telemetry.ringsCleared }}/{{ telemetry.totalRings }} · Score:
-          {{ telemetry.score }}
+          Level {{ levelId }} · Rings: {{ telemetry.ringsCleared }}/{{ telemetry.totalRings }} ·
+          Score: {{ telemetry.score }}
         </div>
       </div>
 
-      <div class="row q-gutter-sm">
+      <div class="row items-center q-gutter-sm">
+        <q-btn-toggle
+          v-model="levelId"
+          unelevated
+          no-caps
+          toggle-color="cyan-6"
+          color="blue-grey-9"
+          text-color="grey-3"
+          :options="levelOptions"
+        />
         <q-btn
           unelevated
           no-caps
@@ -52,6 +61,7 @@
     </q-banner>
 
     <FlightCanvas3D
+      :level-id="levelId"
       :touch-input="touchInput"
       :reset-token="resetToken"
       @telemetry="onTelemetry"
@@ -99,6 +109,16 @@
           @pointerup="clearTouch('roll')"
           @pointerleave="clearTouch('roll')"
           @pointercancel="clearTouch('roll')"
+        />
+        <q-btn
+          unelevated
+          style="touch-action: none"
+          color="blue-grey-8"
+          label="Brake"
+          @pointerdown="setTouch('brake', true)"
+          @pointerup="clearTouch('brake')"
+          @pointerleave="clearTouch('brake')"
+          @pointercancel="clearTouch('brake')"
         />
         <q-btn
           unelevated
@@ -169,7 +189,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import FlightCanvas3D from './components/FlightCanvas3D.vue';
 import { useFlightAudio } from './composables/useFlightAudio';
-import { INITIAL_RINGS } from './config/flight.config';
+import { FLIGHT_LEVELS, type FlightLevelId } from './config/levels.config';
 import type { FlightEvaluation, FlightInput, FlightTelemetry } from './types/flight.types';
 
 type FlightCompletedPayload = FlightEvaluation & {
@@ -199,6 +219,12 @@ const {
   playVictoryTone,
 } = useFlightAudio();
 
+const levelId = ref<FlightLevelId>(1);
+const levelOptions = [
+  { label: 'Day (L1)', value: 1 as FlightLevelId },
+  { label: 'Night (L2)', value: 2 as FlightLevelId },
+];
+
 const resetToken = ref(0);
 const summaryOpen = ref(false);
 const hasPlayedEndAudio = ref(false);
@@ -219,7 +245,7 @@ const telemetry = reactive<FlightTelemetry>({
   inThermal: false,
   score: 0,
   ringsCleared: 0,
-  totalRings: INITIAL_RINGS.length,
+  totalRings: FLIGHT_LEVELS[1].rings.length,
   crashed: false,
   phase: 'takeoff',
   takeoffRating: null,
@@ -289,7 +315,7 @@ const summarySubtitle = computed(() => {
     );
   }
   if (isPerfectLandingSuccess.value) {
-    return 'All 4 checkpoints cleared, gear stayed locked down, and touchdown was smooth, aligned, and within runway bounds.';
+    return `All ${telemetry.totalRings} checkpoints cleared, gear stayed locked down, and touchdown was smooth, aligned, and within runway bounds.`;
   }
   return `Score recorded! You cleared ${telemetry.ringsCleared}/${telemetry.totalRings} checkpoints. Hit all ${telemetry.totalRings} rings and keep a clean landing to complete the simulation successfully.`;
 });
@@ -348,8 +374,8 @@ function launchVictoryConfetti(durationMs = 4200) {
 
     let alive = 0;
     for (const p of confettiPieces) {
-      p.vy += 0.22; // gravidade
-      p.vx *= 0.99; // arrasto
+      p.vy += 0.22;
+      p.vx *= 0.99;
       p.x += p.vx;
       p.y += p.vy;
       p.rotation += p.vRot;
@@ -445,12 +471,20 @@ function handleReset() {
   summaryOpen.value = false;
   hasPlayedEndAudio.value = false;
   lastEvaluation.value = null;
+  telemetry.ringsCleared = 0;
+  telemetry.totalRings = FLIGHT_LEVELS[levelId.value].rings.length;
+  telemetry.score = 0;
   telemetry.crashed = false;
   telemetry.landingGrade = null;
   telemetry.phase = 'takeoff';
   resetTouchInput();
   resetToken.value += 1;
 }
+
+watch(levelId, (nextLevel) => {
+  telemetry.totalRings = FLIGHT_LEVELS[nextLevel].rings.length;
+  handleReset();
+});
 
 watch(
   () => [telemetry.crashed, telemetry.phase] as const,

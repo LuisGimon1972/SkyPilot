@@ -5,13 +5,13 @@ export const SKY_PILOT_MUTE_STORAGE_KEY = 'sky_pilot_game_muted_v1';
 /** Tolerâncias de pouso e rollout para evitar colisão falsa na cabeceira ou nas bordas */
 export const ARRIVAL_TOUCHDOWN_TOLERANCE = {
   /** Multiplicador lateral sobre a meia-largura da pista */
-  lateralMultiplier: 1.25,
+  lateralMultiplier: 1.35,
   /** Margem extra antes da cabeceira de aproximação (em metros, direção +Z) */
-  extraApproachM: 95,
+  extraApproachM: 110,
   /** Margem extra após o fim da pista (em metros, direção -Z) */
-  extraRunoutM: 45,
-  /** Tolerância máxima de alinhamento de rumo em radianos (~31°) */
-  maxHeadingErrorRad: 0.55,
+  extraRunoutM: 55,
+  /** Tolerância máxima de alinhamento de rumo em radianos (~37° para cobrir a chegada diagonal do Nível 2) */
+  maxHeadingErrorRad: 0.65,
   /** Tolerância máxima de inclinação lateral (roll) no toque em radianos (~26°) */
   maxRollErrorRad: 0.45,
   /** Velocidade vertical máxima segura (m/s) */

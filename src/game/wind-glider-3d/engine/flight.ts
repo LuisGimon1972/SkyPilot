@@ -13,6 +13,7 @@ const lerp = (a: number, b: number, t: number) => a + (b - a) * t;
 
 const TOUCHDOWN_ALTITUDE_M = 1.0;
 const MAX_LANDING_SPEED_MS = 70 / 3.6; // 70 km/h
+const MAX_HEADING_ERROR_RAD = 0.72; // ~41° para facilitar aproximação diagonal do Nível 2
 
 function shortestAngleDiff(a: number, b: number): number {
   return Math.abs(Math.atan2(Math.sin(a - b), Math.cos(a - b)));
@@ -42,11 +43,11 @@ export function evaluateLanding(
 ): LandingEvaluation {
   const { localX, localZ } = getRunwayLocalCoords(state.position.x, state.position.z, runway);
   const onRunway =
-    Math.abs(localX) <= runway.width * 1.15 && Math.abs(localZ) <= runway.length * 1.05;
+    Math.abs(localX) <= runway.width * 1.25 && Math.abs(localZ) <= runway.length * 1.1;
 
   const headingError = shortestAngleDiff(state.yaw, runway.heading);
   const reciprocalError = shortestAngleDiff(state.yaw, runway.heading + Math.PI);
-  const aligned = Math.min(headingError, reciprocalError) <= 0.65;
+  const aligned = Math.min(headingError, reciprocalError) <= MAX_HEADING_ERROR_RAD;
   const sinkRate = Math.abs(verticalSpeed);
 
   if (!onRunway || sinkRate > 26 || touchdownSpeed > MAX_LANDING_SPEED_MS + 3) {
@@ -209,7 +210,6 @@ export function stepFlightPhysics(
     }
 
     if (passedEnd && speed < runway.rotationSpeed) {
-      // Colisão direta sem avaliação de descolagem
       return {
         ...state,
         position: { x: nextX, y: TOUCHDOWN_ALTITUDE_M, z: nextZ },
@@ -307,13 +307,13 @@ export function stepFlightPhysics(
   if (touchedGround && runway) {
     const { localX, localZ } = getRunwayLocalCoords(position.x, position.z, runway);
     const overRunway =
-      Math.abs(localX) <= runway.width * 1.15 && Math.abs(localZ) <= runway.length * 1.05;
+      Math.abs(localX) <= runway.width * 1.25 && Math.abs(localZ) <= runway.length * 1.1;
 
     const headingError = Math.min(
       shortestAngleDiff(yaw, runway.heading),
       shortestAngleDiff(yaw, runway.heading + Math.PI),
     );
-    const aligned = headingError <= 0.65 && Math.abs(roll) <= 0.55;
+    const aligned = headingError <= MAX_HEADING_ERROR_RAD && Math.abs(roll) <= 0.55;
     const withinSpeedLimit = state.speed <= MAX_LANDING_SPEED_MS + 3;
 
     if (overRunway && aligned && withinSpeedLimit) {
@@ -374,7 +374,6 @@ export function stepFlightPhysics(
       };
     }
 
-    // Colisão direta fora da pista / desalinhada (sem avaliação)
     return {
       ...state,
       position,

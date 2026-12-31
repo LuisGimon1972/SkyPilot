@@ -18,8 +18,6 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import * as THREE from 'three';
 import {
-  ARRIVAL_RUNWAY_BOUNDS,
-  ARRIVAL_RUNWAY_SPEC,
   ARRIVAL_TOUCHDOWN_TOLERANCE,
   INITIAL_FLIGHT_STATE,
   INITIAL_RINGS,
@@ -27,6 +25,7 @@ import {
   RUNWAY_BOUNDS,
   RUNWAY_SPEC,
 } from '../config/flight.config';
+import { FLIGHT_LEVELS, type FlightLevelId } from '../config/levels.config';
 import { checkRingPass, evaluateLandingAttempt, stepFlightPhysics } from '../engine/flight';
 import type {
   CrashReason,
@@ -56,12 +55,14 @@ const MOUNTAIN_COLLISION_CLEARANCE_M = 2.2;
 
 const props = withDefaults(
   defineProps<{
+    levelId?: FlightLevelId;
     touchInput?: Partial<FlightInput>;
     resetToken: number;
     invertPitch?: boolean;
     enableDragControl?: boolean;
   }>(),
   {
+    levelId: 1,
     invertPitch: false,
     enableDragControl: true,
   },
@@ -75,6 +76,10 @@ const emit = defineEmits<{
 
 const containerRef = ref<HTMLDivElement | null>(null);
 const webglError = ref(false);
+
+function getActiveLevel() {
+  return FLIGHT_LEVELS[props.levelId ?? 1];
+}
 
 let rafId: number | null = null;
 let renderer: THREE.WebGLRenderer | null = null;
@@ -94,6 +99,17 @@ let gearLockedDown = false;
 let lastTelemetryTime = 0;
 let lastTelemetryPhase: FlightState['phase'] | null = null;
 let lastTelemetryCrashed = false;
+
+// Referências de cena para troca dinâmica entre Nível 1 e Nível 2
+let hemiLightRef: THREE.HemisphereLight | null = null;
+let sunLightRef: THREE.DirectionalLight | null = null;
+let sunGroupRef: THREE.Group | null = null;
+let starsPointsRef: THREE.Points | null = null;
+let starsMaterialRef: THREE.PointsMaterial | null = null;
+let seaMatRef: THREE.MeshStandardMaterial | null = null;
+let arrivalRunwayGroupRef: THREE.Group | null = null;
+let ringGeoRef: THREE.TorusGeometry | null = null;
+let appliedAircraftLevelId: FlightLevelId | null = null;
 
 // Brake & tire touchdown audio (Web Audio API — buffers pré-alocados)
 let audioCtx: AudioContext | null = null;
@@ -181,7 +197,6 @@ function initBrakeAudio(): void {
   const ctx = createAudioCtx(AudioContextCtor);
   const now = ctx.currentTime;
 
-  // Buffer contínuo de 1s (mono) para o freio
   const brakeLength = ctx.sampleRate;
   const brakeBuffer = ctx.createBuffer(1, brakeLength, ctx.sampleRate);
   const brakeData = brakeBuffer.getChannelData(0);
@@ -189,7 +204,6 @@ function initBrakeAudio(): void {
     brakeData[i] = Math.random() * 2 - 1;
   }
 
-  // Buffer curto pré-alocado de 0.14s para o toque do pneu
   const touchLength = Math.max(1, Math.floor(ctx.sampleRate * 0.14));
   const touchBuffer = ctx.createBuffer(1, touchLength, ctx.sampleRate);
   const touchData = touchBuffer.getChannelData(0);
@@ -297,9 +311,10 @@ function getRunwayLocalCoords(
   const cosH = Math.cos(spec.heading);
   const sinH = Math.sin(spec.heading);
 
+  // Inverso de replica.rotation.y = -spec.heading
   return {
-    localX: dx * cosH - dz * sinH,
-    localZ: dx * sinH + dz * cosH,
+    localX: dx * cosH + dz * sinH,
+    localZ: -dx * sinH + dz * cosH,
   };
 }
 
@@ -324,12 +339,13 @@ function isWithinRunwayBounds(currentState: FlightState, spec: RunwaySpec): bool
   return Math.abs(localX) <= halfWidth && localZ >= minZ && localZ <= maxZ;
 }
 
-function isWithinArrivalCorridor(currentState: FlightState): boolean {
-  const withinX = Math.abs(currentState.position.x) <= ARRIVAL_RUNWAY_BOUNDS.safeHalfWidth;
-  const withinZ =
-    currentState.position.z <= ARRIVAL_RUNWAY_BOUNDS.safeApproachZ &&
-    currentState.position.z >= ARRIVAL_RUNWAY_BOUNDS.safeFarEndZ;
-  return withinX && withinZ;
+function isWithinArrivalCorridor(currentState: FlightState, spec: RunwaySpec): boolean {
+  const { localX, localZ } = getRunwayLocalCoords(currentState, spec);
+  const safeHalfWidth = spec.width * 0.5 + 80;
+  const halfLength = spec.length * 0.5;
+  return (
+    Math.abs(localX) <= safeHalfWidth && localZ >= -halfLength - 160 && localZ <= halfLength + 240
+  );
 }
 
 function sampleMountainHeightAtWorld(
@@ -589,6 +605,47 @@ function createMountainRingGeometry(
   return geo;
 }
 
+function disposeRingMeshes(): void {
+  for (const mesh of ringMeshes) {
+    scene?.remove(mesh);
+    if (Array.isArray(mesh.material)) mesh.material.forEach((m) => m.dispose());
+    else mesh.material.dispose();
+  }
+  ringMeshes.length = 0;
+}
+
+function rebuildRingMeshes(): void {
+  if (!scene || !ringGeoRef) return;
+  disposeRingMeshes();
+
+  const level = getActiveLevel();
+  const arrival = level.arrivalRunway;
+
+  for (let i = 0; i < rings.length; i++) {
+    const ring = rings[i];
+    if (!ring) continue;
+
+    const ringMat = new THREE.MeshStandardMaterial({
+      color: 0xf59e0b,
+      emissive: 0x78350f,
+      roughness: 0.25,
+    });
+    const mesh = new THREE.Mesh(ringGeoRef, ringMat);
+    mesh.position.set(ring.position.x, ring.position.y, ring.position.z);
+
+    if (level.id === 2) {
+      const nextRing = rings[i + 1];
+      const targetX = nextRing ? nextRing.position.x : arrival.x;
+      const targetY = nextRing ? nextRing.position.y : 20;
+      const targetZ = nextRing ? nextRing.position.z : arrival.z;
+      mesh.lookAt(targetX, targetY, targetZ);
+    }
+
+    scene.add(mesh);
+    ringMeshes.push(mesh);
+  }
+}
+
 function applyRingVisuals(): void {
   ringMeshes.forEach((mesh, idx) => {
     const ring = rings[idx];
@@ -604,6 +661,80 @@ function applyRingVisuals(): void {
   });
 }
 
+function applyLevelAtmosphereAndRunway(): void {
+  const level = getActiveLevel();
+  const atm = level.atmosphere;
+
+  if (scene) {
+    scene.background = new THREE.Color(atm.skyHex);
+    scene.fog = new THREE.FogExp2(atm.fogHex, atm.fogDensity);
+  }
+  if (hemiLightRef) {
+    hemiLightRef.color.setHex(atm.hemiSkyHex);
+    hemiLightRef.groundColor.setHex(atm.hemiGroundHex);
+    hemiLightRef.intensity = atm.hemiIntensity;
+  }
+  if (sunLightRef) {
+    sunLightRef.color.setHex(atm.sunHex);
+    sunLightRef.intensity = atm.sunIntensity;
+  }
+  if (sunGroupRef) {
+    sunGroupRef.visible = atm.showSun;
+  }
+  if (starsPointsRef) {
+    starsPointsRef.visible = atm.showStars;
+  }
+  if (seaMatRef) {
+    seaMatRef.color.setHex(atm.seaHex);
+  }
+
+  // Pista de chegada (diagonal sobre o mar no Nível 2)
+  if (scene) {
+    if (arrivalRunwayGroupRef) {
+      scene.remove(arrivalRunwayGroupRef);
+      arrivalRunwayGroupRef.traverse((obj) => {
+        if (obj instanceof THREE.Mesh) {
+          obj.geometry.dispose();
+          if (Array.isArray(obj.material)) obj.material.forEach((m) => m.dispose());
+          else obj.material.dispose();
+        }
+      });
+      arrivalRunwayGroupRef = null;
+    }
+
+    const accentHex = level.id === 2 ? 0x38bdf8 : 0x22c55e;
+    arrivalRunwayGroupRef = createRunwayReplicaGroup(
+      'arrivalRunwayGroup',
+      level.arrivalRunway,
+      accentHex,
+      level.id === 2,
+    );
+    scene.add(arrivalRunwayGroupRef);
+  }
+
+  // Troca de modelo/cor da aeronave apenas quando levelId muda
+  if (scene && appliedAircraftLevelId !== level.id) {
+    if (aircraft) {
+      scene.remove(aircraft.root);
+      aircraft.dispose();
+      aircraft = null;
+    }
+
+    const rigOptions = {
+      ...(level.aircraftColors ?? {}),
+      ...(level.aircraftVariant !== undefined ? { variant: level.aircraftVariant } : {}),
+    };
+    void rigOptions;
+
+    aircraft = createAircraftRig();
+    const landingGear = createLandingGearRig();
+    landingGearRef = landingGear;
+    aircraft.root.add(landingGear.root);
+    scene.add(aircraft.root);
+    appliedAircraftLevelId = level.id;
+  }
+}
+
 function clearSmoke(): void {
   smokeSpawnTimer = 0;
   for (const puff of smokePuffs) {
@@ -614,8 +745,9 @@ function clearSmoke(): void {
 }
 
 function resetFlight(): void {
+  const level = getActiveLevel();
   state = structuredClone(INITIAL_FLIGHT_STATE);
-  rings = structuredClone(INITIAL_RINGS);
+  rings = structuredClone(level.rings ?? INITIAL_RINGS);
   isDragging = false;
   dragInput.pitch = 0;
   dragInput.roll = 0;
@@ -633,11 +765,14 @@ function resetFlight(): void {
   lastTelemetryTime = 0;
   lastTelemetryPhase = null;
   lastTelemetryCrashed = false;
+
+  applyLevelAtmosphereAndRunway();
+  rebuildRingMeshes();
   applyRingVisuals();
 }
 
 watch(
-  () => props.resetToken,
+  () => [props.resetToken, props.levelId],
   () => resetFlight(),
 );
 
@@ -806,7 +941,12 @@ function emitTelemetryNow(now: number, force = false): void {
   });
 }
 
-function createRunwayReplicaGroup(name: string, spec: RunwaySpec, accentHex: number): THREE.Group {
+function createRunwayReplicaGroup(
+  name: string,
+  spec: RunwaySpec,
+  accentHex: number,
+  isNight = false,
+): THREE.Group {
   const replica = new THREE.Group();
   replica.name = name;
   replica.position.set(spec.x, 0, spec.z);
@@ -815,25 +955,25 @@ function createRunwayReplicaGroup(name: string, spec: RunwaySpec, accentHex: num
   const basePad = new THREE.Mesh(
     new THREE.BoxGeometry(spec.width + 96, 0.5, spec.length + 140),
     new THREE.MeshStandardMaterial({
-      color: 0x3b4d3b,
-      roughness: 0.95,
-      metalness: 0.02,
+      color: isNight ? 0x1e293b : 0x3b4d3b,
+      roughness: 0.9,
+      metalness: 0.08,
     }),
   );
-  basePad.position.set(0, -0.1, 0);
+  basePad.position.set(0, 0.05, 0);
   replica.add(basePad);
 
   const landMesh = new THREE.Mesh(
     new THREE.PlaneGeometry(spec.width + 88, spec.length + 120),
     new THREE.MeshStandardMaterial({
       map: terrainTexture,
-      roughness: 0.95,
-      metalness: 0.02,
+      roughness: 0.92,
+      metalness: 0.04,
       side: THREE.DoubleSide,
     }),
   );
   landMesh.rotation.x = -Math.PI / 2;
-  landMesh.position.y = 0.18;
+  landMesh.position.y = 0.34;
   landMesh.renderOrder = 1;
   replica.add(landMesh);
 
@@ -841,9 +981,10 @@ function createRunwayReplicaGroup(name: string, spec: RunwaySpec, accentHex: num
     new THREE.PlaneGeometry(spec.width, spec.length),
     new THREE.MeshStandardMaterial({
       map: runwayTexture,
-      roughness: 0.72,
-      metalness: 0.05,
-      emissive: new THREE.Color(0x0f291e),
+      roughness: 0.65,
+      metalness: 0.08,
+      emissive: new THREE.Color(isNight ? 0x0c4a6e : 0x0f291e),
+      emissiveIntensity: isNight ? 0.65 : 0.3,
       side: THREE.DoubleSide,
       polygonOffset: true,
       polygonOffsetFactor: -4,
@@ -851,7 +992,7 @@ function createRunwayReplicaGroup(name: string, spec: RunwaySpec, accentHex: num
     }),
   );
   replicaRunway.rotation.x = -Math.PI / 2;
-  replicaRunway.position.y = 0.4;
+  replicaRunway.position.y = 0.62;
   replicaRunway.renderOrder = 3;
   replica.add(replicaRunway);
 
@@ -867,15 +1008,16 @@ function createRunwayReplicaGroup(name: string, spec: RunwaySpec, accentHex: num
     }),
   );
   threshold.rotation.x = -Math.PI / 2;
-  threshold.position.set(0, 0.46, halfL - 10);
+  threshold.position.set(0, 0.72, halfL - 10);
   replica.add(threshold);
 
-  const pylonGeo = new THREE.BoxGeometry(2.6, 18, 2.6);
+  const pylonHeight = isNight ? 36 : 22;
+  const pylonGeo = new THREE.BoxGeometry(3.2, pylonHeight, 3.2);
   const pylonMat = new THREE.MeshBasicMaterial({ color: accentHex, fog: false });
   for (const xSign of [-1, 1]) {
     for (const zSign of [-1, 1]) {
       const pylon = new THREE.Mesh(pylonGeo, pylonMat);
-      pylon.position.set(xSign * (halfW + 3), 9, zSign * halfL);
+      pylon.position.set(xSign * (halfW + 3), pylonHeight * 0.5, zSign * halfL);
       replica.add(pylon);
     }
   }
@@ -1027,10 +1169,12 @@ onMounted(() => {
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored, false);
 
     const hemi = new THREE.HemisphereLight(0xe0f2fe, 0x1e6091, 1.45);
+    hemiLightRef = hemi;
     scene.add(hemi);
 
     const sunLight = new THREE.DirectionalLight(0xfff7ed, 2.0);
     sunLight.position.set(220, 240, -340);
+    sunLightRef = sunLight;
     scene.add(sunLight);
 
     const sunGroup = new THREE.Group();
@@ -1050,7 +1194,35 @@ onMounted(() => {
     );
     sunGroup.add(sunMesh, sunHalo);
     sunGroup.position.set(240, 210, -560);
+    sunGroupRef = sunGroup;
     scene.add(sunGroup);
+
+    // Estrelas para o Nível 2 (ocultas no Nível 1, fora da névoa)
+    const starCount = 900;
+    const starPositions = new Float32Array(starCount * 3);
+    for (let i = 0; i < starCount; i++) {
+      const theta = Math.random() * Math.PI * 2;
+      const phi = Math.acos(Math.random() * 0.78 + 0.22);
+      const r = 680 + Math.random() * 140;
+      starPositions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
+      starPositions[i * 3 + 1] = Math.abs(r * Math.cos(phi)) + 90;
+      starPositions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
+    }
+    const starsGeo = new THREE.BufferGeometry();
+    starsGeo.setAttribute('position', new THREE.BufferAttribute(starPositions, 3));
+    const starsMat = new THREE.PointsMaterial({
+      color: 0xf8fafc,
+      size: 4.8,
+      transparent: true,
+      opacity: 0.92,
+      depthWrite: false,
+      fog: false,
+    });
+    const starsPoints = new THREE.Points(starsGeo, starsMat);
+    starsPoints.visible = false;
+    starsPointsRef = starsPoints;
+    starsMaterialRef = starsMat;
+    scene.add(starsPoints);
 
     const seaGeo = new THREE.PlaneGeometry(2200, 2200);
     const seaMat = new THREE.MeshStandardMaterial({
@@ -1058,6 +1230,7 @@ onMounted(() => {
       roughness: 0.4,
       metalness: 0.15,
     });
+    seaMatRef = seaMat;
     const sea = new THREE.Mesh(seaGeo, seaMat);
     sea.rotation.x = -Math.PI / 2;
     sea.renderOrder = 0;
@@ -1077,13 +1250,6 @@ onMounted(() => {
     const airfieldGroup = buildAirfieldGroup();
     const beaconGroup = airfieldGroup.getObjectByName('beaconGroup') as THREE.Group | undefined;
     scene.add(airfieldGroup);
-
-    const arrivalRunwayGroup = createRunwayReplicaGroup(
-      'arrivalRunwayGroup',
-      ARRIVAL_RUNWAY_SPEC,
-      0x22c55e,
-    );
-    scene.add(arrivalRunwayGroup);
 
     const clouds: CloudItem[] = [];
     const cloudPuffGeo = new THREE.IcosahedronGeometry(1, 1);
@@ -1160,12 +1326,6 @@ onMounted(() => {
       }
     }
 
-    aircraft = createAircraftRig();
-    const landingGear = createLandingGearRig();
-    landingGearRef = landingGear;
-    aircraft.root.add(landingGear.root);
-    scene.add(aircraft.root);
-
     smokeGroup = new THREE.Group();
     smokeGroup.name = 'crashSmokeGroup';
     scene.add(smokeGroup);
@@ -1230,18 +1390,7 @@ onMounted(() => {
       }
     });
 
-    const ringGeo = new THREE.TorusGeometry(10.5, 0.55, 12, 32);
-    for (const ring of rings) {
-      const ringMat = new THREE.MeshStandardMaterial({
-        color: 0xf59e0b,
-        emissive: 0x78350f,
-        roughness: 0.25,
-      });
-      const mesh = new THREE.Mesh(ringGeo, ringMat);
-      mesh.position.set(ring.position.x, ring.position.y, ring.position.z);
-      scene.add(mesh);
-      ringMeshes.push(mesh);
-    }
+    ringGeoRef = new THREE.TorusGeometry(10.5, 0.55, 12, 32);
 
     const airCount = 140;
     const airPositions = new Float32Array(airCount * 3);
@@ -1285,7 +1434,10 @@ onMounted(() => {
       const dt = Math.min((now - lastTime) / 1000, 0.05);
       lastTime = now;
 
-      if (!isPaused && !contextLost && renderer && scene && camera && aircraft) {
+      if (!isPaused && !contextLost && renderer && scene && camera && aircraft && landingGearRef) {
+        const level = getActiveLevel();
+        const arrivalSpec = level.arrivalRunway;
+        const landingGear = landingGearRef;
         const input = readInput();
 
         const isBrakingWithMotion =
@@ -1307,9 +1459,9 @@ onMounted(() => {
         }
 
         const activeRunway =
-          state.phase === 'landing' || isWithinArrivalCorridor(state)
-            ? ARRIVAL_RUNWAY_SPEC
-            : RUNWAY_SPEC;
+          state.phase === 'landing' || isWithinArrivalCorridor(state, arrivalSpec)
+            ? arrivalSpec
+            : level.takeoffRunway;
         state = stepFlightPhysics(state, input, INITIAL_THERMALS, dt, activeRunway);
 
         if (
@@ -1327,7 +1479,6 @@ onMounted(() => {
           };
         }
 
-        // Checagem direta de contato com a montanha (sem avaliação de pouso)
         const mountainOffsetX = state.position.x * 0.25;
         const mountainOffsetZ = state.position.z * 0.25;
         const mountainHeight = sampleMountainHeightAtWorld(
@@ -1415,10 +1566,9 @@ onMounted(() => {
         const atTouchdownAltitude = state.position.y <= TOUCHDOWN_ALTITUDE_M + 0.35;
         const speedSafe = state.speed <= MAX_GOOD_LANDING_SPEED_MS + 2;
         const gearDeployedForLanding = f >= 0.85;
-        const alignedWithRunway = isAlignedWithRunway(state, ARRIVAL_RUNWAY_SPEC);
-        const withinArrivalBounds = isWithinRunwayBounds(state, ARRIVAL_RUNWAY_SPEC);
+        const alignedWithRunway = isAlignedWithRunway(state, arrivalSpec);
+        const withinArrivalBounds = isWithinRunwayBounds(state, arrivalSpec);
 
-        // Resgate de colisão falsa apenas fora de contato com montanha
         const isFalseCrashOnArrival =
           !mountainCrashActive &&
           state.crashed &&
@@ -1444,10 +1594,10 @@ onMounted(() => {
         const isPerfectLanding =
           !mountainCrashActive &&
           allRingsCleared &&
-          (landingApproved || (isValidLanding && isWithinArrivalCorridor(state)));
+          (landingApproved || (isValidLanding && isWithinArrivalCorridor(state, arrivalSpec)));
 
         if (isValidLanding) {
-          const evaluated = evaluateLandingAttempt(state, ARRIVAL_RUNWAY_SPEC, true);
+          const evaluated = evaluateLandingAttempt(state, arrivalSpec, true);
           const nextGrade: LandingEvaluation['grade'] =
             evaluated.grade !== 'CRASH' ? evaluated.grade : isPerfectLanding ? 'A' : 'B';
           const nextDelta = evaluated.grade !== 'CRASH' ? evaluated.scoreDelta : 340;
@@ -1542,6 +1692,8 @@ onMounted(() => {
           if (state.phase === 'landing' && !mountainCrashActive) {
             const pulse = 0.2 + (Math.sin(now * 0.01) * 0.5 + 0.5) * 0.28;
             mat.emissive.setRGB(0.04, pulse, pulse * 0.55);
+          } else if (level.atmosphere.runwayLightsEmissive) {
+            mat.emissive.setRGB(0.08, 0.16, 0.24);
           } else {
             mat.emissive.setRGB(0.06, 0.09, 0.14);
           }
@@ -1659,6 +1811,12 @@ onMounted(() => {
         mountains.position.set(mountainOffsetX, 0, mountainOffsetZ);
 
         sunGroup.position.set(state.position.x + 240, 210, state.position.z - 560);
+        if (starsPointsRef) {
+          starsPointsRef.position.set(state.position.x, 0, state.position.z);
+          if (starsMaterialRef && starsPointsRef.visible) {
+            starsMaterialRef.opacity = 0.84 + Math.sin(now * 0.002) * 0.12;
+          }
+        }
 
         const targetFov = boostActive ? 68 : 60;
         if (Math.abs(camera.fov - targetFov) > 0.05) {
@@ -1712,6 +1870,11 @@ onBeforeUnmount(() => {
   }
 
   disposeBrakeAudio();
+  disposeRingMeshes();
+  ringGeoRef?.dispose();
+  ringGeoRef = null;
+  starsMaterialRef = null;
+  starsPointsRef = null;
 
   runwayTexture?.dispose();
   runwayTexture = null;
@@ -1720,6 +1883,7 @@ onBeforeUnmount(() => {
 
   aircraft?.dispose();
   aircraft = null;
+  appliedAircraftLevelId = null;
   landingGearRef = null;
   smokeGroup = null;
   smokePuffs.length = 0;
@@ -1731,9 +1895,13 @@ onBeforeUnmount(() => {
       else obj.material.dispose();
     }
   });
+  scene?.clear();
+  scene = null;
+  camera = null;
 
   renderer?.dispose();
   renderer?.domElement.remove();
+  renderer = null;
 });
 </script>
 

@@ -36,29 +36,56 @@ export interface FlightLevelConfig {
   atmosphere: LevelAtmosphere;
 }
 
-// Pista de chegada do Nível 2 na diagonal sobre o mar
+// Pista de chegada do Nível 2 em cima/direita na diagonal (saída permanece RUNWAY_SPEC)
 export const NIGHT_ARRIVAL_RUNWAY_SPEC: RunwaySpec = {
   ...ARRIVAL_RUNWAY_SPEC,
-  x: -420,
-  z: -560,
+  x: 185,
+  z: -430,
   heading: Math.PI * 0.25, // 45° na diagonal
 };
 
-// Mantém os anéis do Nível 1 e adiciona +2 checkpoints no Nível 2
-const EXTRA_NIGHT_RINGS: FlightRing[] = [
-  {
-    id: 'night-ring-extra-1',
-    position: { x: -160, y: 58, z: -360 },
-    radius: 11,
+function buildNightTunnelRings(arrival: RunwaySpec): FlightRing[] {
+  const halfLen = arrival.length * 0.5;
+  const dirX = Math.sin(-arrival.heading);
+  const dirZ = Math.cos(-arrival.heading);
+
+  const penultimatePos = {
+    x: arrival.x + dirX * (halfLen + 150),
+    y: 44,
+    z: arrival.z + dirZ * (halfLen + 150),
+  };
+
+  const finalPos = {
+    x: arrival.x + dirX * (halfLen + 65),
+    y: 26,
+    z: arrival.z + dirZ * (halfLen + 65),
+  };
+
+  const start = { x: 0, y: 28, z: -105 };
+  const waypoints: Array<{ x: number; y: number; z: number; radius: number }> = [];
+
+  // Apenas pontos intermédios (nunca t = 1, para não duplicar penultimatePos)
+  const midSteps = 3;
+  for (let i = 0; i < midSteps; i++) {
+    const t = i / midSteps; // 0, 0.33, 0.66
+    const arcLift = Math.sin(t * Math.PI) * 30;
+    waypoints.push({
+      x: start.x + (penultimatePos.x - start.x) * t,
+      y: start.y + (penultimatePos.y - start.y) * t + arcLift,
+      z: start.z + (penultimatePos.z - start.z) * t,
+      radius: 11.5,
+    });
+  }
+
+  waypoints.push({ ...penultimatePos, radius: 11.5 }, { ...finalPos, radius: 12 });
+
+  return waypoints.map((wp, idx) => ({
+    id: `night-tunnel-${idx + 1}`,
+    position: { x: wp.x, y: wp.y, z: wp.z },
+    radius: wp.radius,
     passed: false,
-  },
-  {
-    id: 'night-ring-extra-2',
-    position: { x: -300, y: 34, z: -475 },
-    radius: 11,
-    passed: false,
-  },
-];
+  }));
+}
 
 export const FLIGHT_LEVELS: Record<FlightLevelId, FlightLevelConfig> = {
   1: {
@@ -91,7 +118,7 @@ export const FLIGHT_LEVELS: Record<FlightLevelId, FlightLevelConfig> = {
   },
   2: {
     id: 2,
-    name: 'Noite — Diagonal Marítima',
+    name: 'Noite — Túnel Diagonal',
     aircraftVariant: 'night-interceptor',
     aircraftColors: {
       bodyHex: 0x1e293b,
@@ -101,16 +128,16 @@ export const FLIGHT_LEVELS: Record<FlightLevelId, FlightLevelConfig> = {
     },
     takeoffRunway: RUNWAY_SPEC,
     arrivalRunway: NIGHT_ARRIVAL_RUNWAY_SPEC,
-    rings: [...structuredClone(INITIAL_RINGS), ...structuredClone(EXTRA_NIGHT_RINGS)],
+    rings: buildNightTunnelRings(NIGHT_ARRIVAL_RUNWAY_SPEC),
     atmosphere: {
       skyHex: 0x070d1f,
       fogHex: 0x0b1633,
-      fogDensity: 0.0018,
+      fogDensity: 0.0009,
       hemiSkyHex: 0x38bdf8,
       hemiGroundHex: 0x091326,
-      hemiIntensity: 0.55,
+      hemiIntensity: 0.85,
       sunHex: 0xbae6fd, // luar frio
-      sunIntensity: 0.75,
+      sunIntensity: 0.95,
       seaHex: 0x042f4a,
       showSun: false,
       showStars: true,
